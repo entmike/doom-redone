@@ -1290,13 +1290,16 @@ function R_DrawViewBorder() {
         row = y * RW;
         for (i = 0; i < RW; i++) viewbuffer[row + i] = backScreen[s + (i / S | 0)];
     }
-    // side strips for the view rows
+    // side strips for the view rows. HIGH-RES BUGFIX: the right strip must
+    // start at the ABSOLUTE index row+side+w (ps=side+w wiped from row 0
+    // down through the view: '-' shrink blacked the whole 3D view), and its
+    // logical source column is (i-row)/S, not i/S.
     for (y = top; y < pb; y++) {
         s = (y / S | 0) * SCREENWIDTH;
         row = y * RW;
         for (i = 0; i < side; i++) viewbuffer[row + i] = backScreen[s + (i / S | 0)];
-        var ps = side + w, prend = row + RW;
-        for (i = ps; i < prend; i++) viewbuffer[i] = backScreen[s + (i / S | 0)];
+        var ps = row + side + w, prend = row + RW;
+        for (i = ps; i < prend; i++) viewbuffer[i] = backScreen[s + ((i - row) / S | 0)];
     }
 }
 

@@ -102,6 +102,29 @@ const w2 = renderAt(ctxNew, 2, 8, 0);
 check('2x windowed: scaledviewwidth == 8*32*2, viewheight == ((8*168/10)&~7)*2',
   w2.sw === 512 && w2.vh === ((8 * 168 / 10) & ~7) * 2, w2);
 check('2x windowed: view window centered inset', w2.ww === (640 - 512) >> 1, w2);
+
+// ---- the border pass must NOT eat the rendered view (live user repro: '-'
+// shrink blacked the whole 3D view at S>1 — R_DrawViewBorder right-strip loop
+// started at column index instead of row+side+w absolute).
+for (const s of [1, 2, 4]) {
+  const c = JSON.parse(run(ctxNew, `(function(){
+    setRenderScale(${s}); R_SetViewSize(7,0); R_ExecuteSetViewSize();
+    R_RenderPlayerView(G.players[0]);
+    function cen(){var n=0,t=0;
+      for(var y=viewwindowy;y<viewwindowy+viewheight;y+=2)
+        for(var x=viewwindowx;x<viewwindowx+scaledviewwidth;x+=2){t++;var v=viewbuffer[y*RW+x];if(v) n++;}
+      return Math.round(100*n/t);}
+    var before=cen();
+    R_DrawViewBorder();
+    var after=cen();
+    // border region itself (row above the view) must be non-black too
+    var bn=0,bt=0;
+    for(var x=viewwindowx;x<viewwindowx+scaledviewwidth;x+=2){bt++;if(viewbuffer[(viewwindowy-1)*RW+x])bn++;}
+    return JSON.stringify({before:before,after:after,borderPct:Math.round(100*bn/bt)});
+  })()`));
+  check(`scale ${s}: R_DrawViewBorder preserves the rendered view`, c.before > 90 && c.after > 90, c);
+  check(`scale ${s}: border strip above view is drawn`, c.borderPct > 90, c);
+}
 check('2x windowed renders', w2.nb > w2.n * 0.3, w2);
 
 // ---- LOW detail toggle at 2x must not throw (detailshift pair-writes on RW stride)
