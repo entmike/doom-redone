@@ -70,10 +70,16 @@ const n1 = renderAt(ctxNew, 1, 11, 0);
 check('scale 1 fullscreen raster is 320x200', n1.RW === 320 && n1.RH === 200, n1);
 check('scale 1 renders the view (mostly non-black)', n1.nb > n1.n * 0.5, n1);
 
+// Baseline = the commit high-res branched from. Pinned via high-res~1 so it
+// survives main advancing (after the merge, main:src/engine.js IS the new
+// engine — comparing against it proves nothing).
 let oldSrc = null;
-try { oldSrc = execSync('git -C ' + JSON.stringify(root).slice(1, -1) +
-  ' show main:src/engine.js', { maxBuffer: 64 * 1024 * 1024 }).toString(); }
-catch (e) { console.log('note - main:src/engine.js unavailable; A/B skipped'); }
+const repo = JSON.stringify(root).slice(1, -1);
+try {
+  execSync('git -C ' + repo + ' rev-parse high-res~1', { stdio: 'pipe' });
+  oldSrc = execSync('git -C ' + repo +
+    ' show high-res~1:src/engine.js', { maxBuffer: 64 * 1024 * 1024 }).toString();
+} catch (e) { console.log('note - high-res~1:src/engine.js unavailable; A/B skipped'); }
 if (oldSrc) {
   const o = renderOld(boot(oldSrc));
   const n1b = renderAt(ctxNew, 1, 11, 0);
