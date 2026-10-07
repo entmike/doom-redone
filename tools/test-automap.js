@@ -178,6 +178,39 @@ const sL2 = AM._state();
 check('re-entry works on new map', AM.active() && sL2.m_w > 0);
 AM.Stop();
 
+// ---- WHEEL ZOOM (DEVIATION gate): AM.WheelZoom rides vanilla zoom math ---
+AM.Responder(9);                        // make sure automap is active
+{
+  const s = AM._state();
+  const sc0 = s.scale_mtof, w0 = s.m_w;
+  check('WheelZoom returns true while automap active', AM.WheelZoom(true) === true);
+  const s1 = AM._state();
+  check('wheel-in raises scale_mtof and shrinks window',
+    s1.scale_mtof > sc0 && s1.m_w < w0, { s0: sc0, s1: s1.scale_mtof, w0: w0, w1: s1.m_w });
+  // exactly 8 vanilla zoom tics: scale_mtof == FM-chain of M_ZOOMIN x8
+  const FU = 65536, M_ZOOMIN = Math.floor(1.02 * FU);
+  let expect = sc0; for (let i = 0; i < 8; i++) expect = run(`FixedMul(${expect},${M_ZOOMIN})`);
+  check('wheel-in == 8 vanilla M_ZOOMIN tics (below clamp)', s1.scale_mtof === expect,
+    { got: s1.scale_mtof, want: expect });
+  // ticker must NOT keep zooming (multipliers re-armed/disarmed cleanly)
+  run('AM.Ticker()');
+  check('ticker does not continue wheel zoom after call',
+    AM._state().scale_mtof === s1.scale_mtof, { after: AM._state().scale_mtof });
+  // zoom all the way out: clamps at min_scale_mtof, never below
+  for (let i = 0; i < 40; i++) AM.WheelZoom(false);
+  const smin = AM._state();
+  check('wheel-out clamps at min_scale_mtof', smin.scale_mtof === smin.min_scale_mtof,
+    { got: smin.scale_mtof, min: smin.min_scale_mtof });
+  // and in clamps at max: zoom in hard, then one more — stays at max path
+  for (let i = 0; i < 60; i++) AM.WheelZoom(true);
+  const smax = AM._state();
+  check('wheel-in clamps at max_scale_mtof', smax.scale_mtof === smax.max_scale_mtof,
+    { got: smax.scale_mtof, max: smax.max_scale_mtof });
+  // inactive automap: no-op
+  AM.Stop();
+  check('WheelZoom no-op when automap closed', AM.WheelZoom(true) === false);
+}
+
 // ---- HIGH-RES: automap rasterizes natively into the PHYSICAL raster -------
 // Geometry (pan/zoom/window) must stay identical; only raster density changes.
 const geoBefore = AM._state();

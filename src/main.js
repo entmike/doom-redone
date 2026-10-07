@@ -511,6 +511,13 @@ function wheelPickWeapon(deltaY) {
 }
 window.addEventListener('wheel', e => {
   if (document.pointerLockElement !== canvas || gamestate !== 'level') return;
+  // DEVIATION (user-requested): with the automap open, the wheel drives the
+  // in-game map zoom instead of weapon cycling (vanilla has no wheel at all).
+  if (window.AM && AM.active()) {
+    e.preventDefault();
+    if (e.deltaY !== 0) AM.WheelZoom(e.deltaY < 0);
+    return;
+  }
   const pick = wheelPickWeapon(e.deltaY);
   if (pick === null) return;
   e.preventDefault();

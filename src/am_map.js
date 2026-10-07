@@ -342,6 +342,23 @@
     return rc;
   }
 
+  // ---- AM_WheelZoom — DEVIATION (user-requested, browser port): scroll
+  // wheel steps the map zoom while the automap is open. Vanilla has no
+  // wheel input, so this rides the GOSPEL zoom machinery: arm the vanilla
+  // M_ZOOMIN/M_ZOOMOUT multipliers and run AM_changeWindowScale() a few
+  // tics' worth (same per-tic math, same min/max clamps via
+  // AM_min/maxOutWindowScale), then disarm so AM_Ticker doesn't keep
+  // zooming. Scroll up zooms in, matching the side-panel map widget.
+  var WHEEL_ZOOM_TICS = 8;                      // ~1.02^8 = +17% per notch
+  function AM_WheelZoom(zoomIn) {
+    if (!automapactive) return false;
+    if (zoomIn) { mtof_zoommul = M_ZOOMIN;  ftom_zoommul = M_ZOOMOUT; }
+    else        { mtof_zoommul = M_ZOOMOUT; ftom_zoommul = M_ZOOMIN; }
+    for (var i = 0; i < WHEEL_ZOOM_TICS; i++) AM_changeWindowScale();
+    mtof_zoommul = FRACUNIT; ftom_zoommul = FRACUNIT;
+    return true;
+  }
+
   // ---- AM_Ticker -------------------------------------------------------------
   function AM_changeWindowScale() {
     scale_mtof = FM(scale_mtof, mtof_zoommul);
@@ -630,6 +647,7 @@
     Drawer: AM_Drawer,
     Stop: AM_Stop,
     Start: AM_Start,
+    WheelZoom: AM_WheelZoom,          // DEVIATION: scroll-wheel automap zoom
     active: function () { return automapactive; },
     following: function () { return !!followplayer; },
     // consumed by main.js each draw: status bar refresh on enter/exit
