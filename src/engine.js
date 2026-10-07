@@ -26,7 +26,18 @@ var MAXDRAWSEGS = 256, MAXSEGS = 32;                       // r_defs.h, r_bsp.c
 var MAXVISPLANES = 128, MAXOPENINGS = SCREENWIDTH * 64;    // r_plane.c
 var SIL_BOTTOM = 1, SIL_TOP = 2, SIL_BOTH = 3;             // r_defs.h
 var LIGHTLEVELS = 16, LIGHTSEGSHIFT = 4, MAXLIGHTSCALE = 48, LIGHTSCALESHIFT = 12;
+// HIGH-RES: wall/sprite scales grow x RENDER_SCALE, so the scalelight index
+// (scale >> LIGHTSCALESHIFT) grows with it. MAXLIGHTSCALE_LIGHT is the
+// vanilla 48; the live MAXLIGHTSCALE is 48 * RENDER_SCALE (the scalelight
+// builder's `j * SCREENWIDTH / viewwidth` normalization then maps physical
+// index S*j_v to vanilla level j_v — identical shading per screen position).
+var MAXLIGHTSCALE_LIGHT = 48;
 var MAXLIGHTZ = 128, LIGHTZSHIFT = 20;                     // 1.10 = 20 (spec §14)
+// HIGH-RES NOTE: zlight stays EXACTLY vanilla (128 buckets, SCREENWIDTH/2
+// focal): plane `distance = planeheight * yslope` is scale-INVARIANT (yslope
+// numerator and dy both scale with S), so the zlight index a plane computes
+// at 2x is the same bucket vanilla computes at 1x — shading matches per
+// world position for free.
 var NUMCOLORMAPS = 32, DISTMAP = 2;                        // r_main.c
 var INVERSECOLORMAP = 32;                                  // p_user.c:41
 var ANGLETOSKYSHIFT = 22;                                  // r_sky.h
@@ -979,6 +990,74 @@ function P_CheckSight(t1, t2) {
 // viewbuffer: Uint32Array(320*200) XRGB8888 (0xFF000000|rrggbb) — main.js
 // uploads it directly (little-endian byte order == DOOM palette RGB).
 // ===========================================================================
+// ---- DEVIATION (high-res branch): dynamic physical raster -----------------
+// SCREENWIDTH/SCREENHEIGHT stay the LOGICAL vanilla frame: every gospel ratio
+// formula (pspritescale, pspriteiscale, scalelight normalization, patch/HUD
+// space, zlight focal anchor) is anchored to them. RENDER_SCALE (integer
+// 1..4, default 1 = original) multiplies the PHYSICAL raster: the view
+// renders at RW x RH = 320S x 200S with projection/yslope/distscale all
+// scaled with it — walls, sprites and flats get true extra detail (NOT a
+// nearest upscale). The vanilla blocky-detail toggle (detailshift) keeps its
+// own semantics on top. Every screen-buffer array is reallocated in place
+// when the scale changes (renderSizeDirty -> allocScreenBuffers at the top
+// of R_ExecuteSetViewSize). Classic-script `var`s rebind the window
+// property, so consumers (main.js bare `viewbuffer`, global.viewbuffer)
+// pick up the new arrays automatically.
+var RENDER_SCALE = 1;
+var RW = 320, RH = 200, RK = 256;   // physical width / height / row capacity
+var renderSizeDirty = true, appliedScale = 0;
+function setRenderScale(s) {
+    s = Math.max(1, Math.min(4, Math.round(+s || 1)));
+    if (s === RENDER_SCALE) return false;
+    RENDER_SCALE = s; renderSizeDirty = true; return true;
+}
+function allocScreenBuffers() {
+    renderSizeDirty = false; appliedScale = RENDER_SCALE;
+    RW = SCREENWIDTH * RENDER_SCALE;
+    RH = SCREENHEIGHT * RENDER_SCALE;
+    RK = RH + 64;                       // headroom for C out-of-range writes
+    viewbuffer = new Uint32Array(RW * RK);
+    ylookup = new Int32Array(RK);
+    columnofs = new Int32Array(RW + 2); // +2: [dx+1] pair write at dx == RW-1
+    negonearray = new Int16Array(RW); negonearray.fill(-1);
+    screenheightarray = new Int16Array(RW);
+    xtoviewangle = new Uint32Array(RW + 1);
+    yslope = new Int32Array(RK);
+    distscale = new Int32Array(RW);
+    MAXOPENINGS = RW * 64;
+    openings = new Int16Array(MAXOPENINGS + MPOOLBIAS);
+    floorclip = new Int16Array(RW);
+    ceilingclip = new Int16Array(RW);
+    spanstart = new Int32Array(RK + 2);
+    spanstop = new Int32Array(RK);
+    cachedheight = new Int32Array(RK);
+    cacheddistance = new Int32Array(RK);
+    cachedxstep = new Int32Array(RK);
+    cachedystep = new Int32Array(RK);
+    clipbot = new Int16Array(RW);
+    cliptop = new Int16Array(RW);
+    // HIGH-RES: light scale tables track the scale (see MAXLIGHTSCALE_LIGHT)
+    MAXLIGHTSCALE = MAXLIGHTSCALE_LIGHT * RENDER_SCALE;
+    scalelightfixed = new Int32Array(MAXLIGHTSCALE);
+    walllights = scalelightfixed;      // module-load binding is now stale
+    spritelights = scalelight;         // ditto (only ever read via scalelight[])
+    scalelight.length = 0;
+    for (var sl = 0; sl < LIGHTLEVELS; sl++)
+        scalelight.push(new Int32Array(MAXLIGHTSCALE));
+    // visplane pad layout tracks RW (marks byte block: pad1, top[RW], pad2,
+    // pad3, bottom[RW], pad4)
+    VP_PAD2 = RW + 1; VP_PAD3 = RW + 2; VP_BOT = RW + 3; VP_PAD4 = 2 * RW + 3;
+    visplanes.length = 0; lastvisplane = 0;   // pools rebuilt at new marks size
+    lastopening = 0;
+    backScreen = null; backScreenKey = '';    // rebuilt lazily at new size
+    // fuzz dither samples the neighbouring screen COLUMN: rebuild the
+    // offsets for the new row stride (same vanilla sign pattern).
+    FUZZOFF = RW;
+    for (var q = 0; q < 50; q++) fuzzoffset[q] = FUZZ_SIGN[q] * RW;
+    fuzzpos = 0;
+}
+var FUZZ_SIGN = [1,-1,1,-1,1,1,-1,1,1,-1,1,1,1,-1,1,1,1,-1,-1,-1,-1,1,-1,-1,
+                 1,1,1,1,-1,1,-1,1,1,-1,-1,1,1,-1,-1,-1,-1,1,1,1,1,-1,1,1,-1,1];
 var viewbuffer = new Uint32Array(SCREENWIDTH * SCREENHEIGHT);
 var ylookup = new Int32Array(SCREENHEIGHT);
 var columnofs = new Int32Array(SCREENWIDTH);
@@ -1037,8 +1116,16 @@ function setScreenSize(screenblocks) {  // ARCHITECTURE.md name
 function R_ExecuteSetViewSize() {
     var cosadj, dy, i, j, level, startmap;
     setsizeneeded = false;
-    if (setblocks === 11) { scaledviewwidth = SCREENWIDTH; viewheight = SCREENHEIGHT; }
-    else { scaledviewwidth = setblocks * 32; viewheight = (setblocks * 168 / 10) & ~7; }
+    // HIGH-RES: reallocate the physical raster first if the scale changed
+    // (allocScreenBuffers also resets the visplane/openings pools).
+    if (renderSizeDirty || appliedScale !== RENDER_SCALE) allocScreenBuffers();
+    // HIGH-RES: view geometry is the vanilla logical size x RENDER_SCALE
+    // (fullscreen == the whole physical raster RW x RH).
+    if (setblocks === 11) { scaledviewwidth = RW; viewheight = RH; }
+    else {
+        scaledviewwidth = setblocks * 32 * RENDER_SCALE;
+        viewheight = ((setblocks * 168 / 10) & ~7) * RENDER_SCALE;
+    }
     detailshift = setdetail;
     viewwidth = scaledviewwidth >> detailshift;
     centery = viewheight / 2 | 0;
@@ -1081,14 +1168,15 @@ function R_ExecuteSetViewSize() {
     R_InitLightTables();               // zlight is start-up-only in C; same math
 }
 
-// R_InitBuffer (r_draw.c:696)
+// R_InitBuffer (r_draw.c:696) — HIGH-RES: physical raster RW stride; the
+// statusbar row reservation is the logical 32 rows x RENDER_SCALE.
 function R_InitBuffer(width, height) {
     var i;
-    viewwindowx = (SCREENWIDTH - width) >> 1;
+    viewwindowx = (RW - width) >> 1;
     for (i = 0; i < width; i++) columnofs[i] = viewwindowx + i;
-    if (width === SCREENWIDTH) viewwindowy = 0;
-    else viewwindowy = (SCREENHEIGHT - SBARHEIGHT - height) >> 1;
-    for (i = 0; i < height; i++) ylookup[i] = (i + viewwindowy) * SCREENWIDTH;
+    if (width === RW) viewwindowy = 0;
+    else viewwindowy = (RH - SBARHEIGHT * RENDER_SCALE - height) >> 1;
+    for (i = 0; i < height; i++) ylookup[i] = (i + viewwindowy) * RW;
 }
 
 // ---- R_FillBackScreen / R_DrawViewBorder (r_draw.c:726 / r_draw.c:832) ----
@@ -1104,10 +1192,14 @@ function R_InitBuffer(width, height) {
 // vanilla memcpy-copies raw palette INDEX bytes and remaps at blit time, so
 // the border flashes with pickup/invuln palette changes — paletteVersion
 // rebuilds our cached RGB cache on every I_SetPalette to match.
-var backScreen = null;            // Uint32Array(320*200) RGB pattern+bevel
+// HIGH-RES: the back screen stays at the LOGICAL 320x168 chrome size (the
+// FLOOR7_2 wallpaper and BRDR_* bevels are vanilla art — nearest-upscaled at
+// composite time, never re-tiled); R_DrawViewBorder upscales it onto the
+// physical raster.
+var backScreen = null;            // Uint32Array logical RGB pattern+bevel
 var backScreenKey = '';
 function R_FillBackScreen(force) {
-    if (scaledviewwidth === SCREENWIDTH) return;
+    if (scaledviewwidth === RW) return;
     var key = scaledviewwidth + 'x' + viewheight + '@' + viewwindowx + ',' + viewwindowy + '#' + paletteVersion;
     if (!force && backScreen && backScreenKey === key) return;
     if (!backScreen) backScreen = new Uint32Array(SCREENWIDTH * SCREENHEIGHT);
@@ -1121,6 +1213,8 @@ function R_FillBackScreen(force) {
             backScreen[row + x] = PIX_LUT[flat[src + (x & 63)]] >>> 0;  // raw index, table 0
     }
     // Beveled edge around the view window (V_DrawPatch: x-=left, y-=top).
+    // HIGH-RES: viewwindowx/y are PHYSICAL; backScreen is logical space —
+    // convert with the same ratio R_DrawViewBorder scales out with.
     function bevel(name, px, py) {
         var d = STATUSBAR.patches[name];
         if (!d) return;
@@ -1137,39 +1231,67 @@ function R_FillBackScreen(force) {
             }
         }
     }
-    for (var bx = 0; bx < scaledviewwidth; bx += 8) {
-        bevel('BRDR_T', viewwindowx + bx, viewwindowy - 8);
-        bevel('BRDR_B', viewwindowx + bx, viewwindowy + viewheight);
+    var lvx = viewwindowx / RENDER_SCALE | 0, lvy = viewwindowy / RENDER_SCALE | 0;
+    var lsw = scaledviewwidth / RENDER_SCALE | 0, lvh = viewheight / RENDER_SCALE | 0;
+    for (var bx = 0; bx < lsw; bx += 8) {
+        bevel('BRDR_T', lvx + bx, lvy - 8);
+        bevel('BRDR_B', lvx + bx, lvy + lvh);
     }
-    for (var by = 0; by < viewheight; by += 8) {
-        bevel('BRDR_L', viewwindowx - 8, viewwindowy + by);
-        bevel('BRDR_R', viewwindowx + scaledviewwidth, viewwindowy + by);
+    for (var by = 0; by < lvh; by += 8) {
+        bevel('BRDR_L', lvx - 8, lvy + by);
+        bevel('BRDR_R', lvx + lsw, lvy + by);
     }
-    bevel('BRDR_TL', viewwindowx - 8, viewwindowy - 8);
-    bevel('BRDR_TR', viewwindowx + scaledviewwidth, viewwindowy - 8);
-    bevel('BRDR_BL', viewwindowx - 8, viewwindowy + viewheight);
-    bevel('BRDR_BR', viewwindowx + scaledviewwidth, viewwindowy + viewheight);
+    bevel('BRDR_TL', lvx - 8, lvy - 8);
+    bevel('BRDR_TR', lvx + lsw, lvy - 8);
+    bevel('BRDR_BL', lvx - 8, lvy + lvh);
+    bevel('BRDR_BR', lvx + lsw, lvy + lvh);
 }
 
 // R_DrawViewBorder (r_draw.c:832): erase-to-pattern outside the view window.
 // Vanilla's three R_VideoErase passes (top+left, bottom-right, alternating
 // side strips) cover exactly the same pixels as this explicit decomposition.
 function R_DrawViewBorder() {
-    if (scaledviewwidth === SCREENWIDTH) return;
+    if (scaledviewwidth === RW) return;
     R_FillBackScreen(false);
     var top = viewwindowy, side = viewwindowx, w = scaledviewwidth, h = viewheight;
-    var i, y, row;
-    var n = top * SCREENWIDTH;                       // rows above the view
-    for (i = 0; i < n; i++) viewbuffer[i] = backScreen[i];
-    var bstart = (top + h) * SCREENWIDTH;            // rows below (to the bar)
-    var bend = (SCREENHEIGHT - SBARHEIGHT) * SCREENWIDTH;
-    for (i = bstart; i < bend; i++) viewbuffer[i] = backScreen[i];
-    for (y = top; y < top + h; y++) {                // side strips per row
-        row = y * SCREENWIDTH;
-        for (i = 0; i < side; i++) viewbuffer[row + i] = backScreen[row + i];
-        var rs = row + side + w;
-        var rend = row + SCREENWIDTH;
-        for (i = rs; i < rend; i++) viewbuffer[i] = backScreen[i];
+    var i, y, row, s, S = RENDER_SCALE;
+    if (S === 1) {
+        var n = top * RW;                         // rows above the view
+        for (i = 0; i < n; i++) viewbuffer[i] = backScreen[i];
+        var bstart = (top + h) * RW;              // rows below (to the bar)
+        var bend = (RH - SBARHEIGHT * S) * RW;
+        for (i = bstart; i < bend; i++) viewbuffer[i] = backScreen[i];
+        for (y = top; y < top + h; y++) {         // side strips per row
+            row = y * RW;
+            for (i = 0; i < side; i++) viewbuffer[row + i] = backScreen[row + i];
+            var rs = row + side + w;
+            var rend = row + RW;
+            for (i = rs; i < rend; i++) viewbuffer[i] = backScreen[row + i];
+        }
+        return;
+    }
+    // HIGH-RES: nearest-upscale the logical back screen onto the physical
+    // raster outside the view window. Logical row/col = physical / S.
+    // rows above the view window
+    for (y = 0; y < top; y++) {
+        s = (y / S | 0) * SCREENWIDTH;
+        row = y * RW;
+        for (i = 0; i < RW; i++) viewbuffer[row + i] = backScreen[s + (i / S | 0)];
+    }
+    // rows below the view window (up to the statusbar reservation)
+    var pb = top + h, pend = RH - SBARHEIGHT * S;
+    for (y = pb; y < pend; y++) {
+        s = (y / S | 0) * SCREENWIDTH;
+        row = y * RW;
+        for (i = 0; i < RW; i++) viewbuffer[row + i] = backScreen[s + (i / S | 0)];
+    }
+    // side strips for the view rows
+    for (y = top; y < pb; y++) {
+        s = (y / S | 0) * SCREENWIDTH;
+        row = y * RW;
+        for (i = 0; i < side; i++) viewbuffer[row + i] = backScreen[s + (i / S | 0)];
+        var ps = side + w, prend = row + RW;
+        for (i = ps; i < prend; i++) viewbuffer[i] = backScreen[s + (i / S | 0)];
     }
 }
 
@@ -1252,7 +1374,7 @@ var colfunc = null, basecolfunc = null, fuzzcolfunc = null,
 
 function R_DrawColumn() {
     var count = dc_yh - dc_yl;
-    if (count < 0 || count >= SCREENHEIGHT) return;  // JS guard vs C UB (clipped by caller)
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
     var dest = ylookup[dc_yl] + columnofs[dc_x];
     var fracstep = dc_iscale;
     var frac = (dc_texturemid + (dc_yl - centery) * fracstep) | 0;
@@ -1262,13 +1384,13 @@ function R_DrawColumn() {
         // are assumed 128 wide; procedural textures wrap by power of 2.
         viewbuffer[dest] =
             PIX_LUT[(cm + (src[off + ((frac >> FRACBITS) & 127)] & 0xff)) >>> 0];
-        dest += SCREENWIDTH;
+        dest += RW;
         frac = (frac + fracstep) | 0;
     } while (count--);
 }
 function R_DrawColumnLow() {
     var count = dc_yh - dc_yl;
-    if (count < 0 || count >= SCREENHEIGHT) return;  // JS guard vs C UB (clipped by caller)
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
     // DEVIATION (user-reported "sprites not rendering in LOW mode"): gospel
     // R_DrawColumnLow (r_draw.c) does `dc_x <<= 1` on the GLOBAL dc_x, and
     // gospel R_DrawVisSprite (r_things.c:430) loops `for (dc_x=vis->x1;
@@ -1290,7 +1412,7 @@ function R_DrawColumnLow() {
     do {
         var px = PIX_LUT[(cm + (src[off + ((frac >> FRACBITS) & 127)] & 0xff)) >>> 0];
         viewbuffer[dest2] = px; viewbuffer[dest] = px;
-        dest += SCREENWIDTH; dest2 += SCREENWIDTH;
+        dest += RW; dest2 += RW;
         frac = (frac + fracstep) | 0;
     } while (count--);
 }
@@ -1302,6 +1424,9 @@ function R_DrawColumnLow() {
 // reverse-map with an exact-colour cache (every pixel in viewbuffer was
 // produced by PIX_LUT, so the reverse hit is always exact).
 var FUZZTABLE = 50, FUZZOFF = SCREENWIDTH;
+// HIGH-RES: the +/- one-column offsets are REBUILT from RW whenever the
+// raster resizes (allocScreenBuffers); the literal table below is the
+// vanilla scale-1 pattern (±320 == ±1 column).
 var fuzzoffset = [
     FUZZOFF, -FUZZOFF, FUZZOFF, -FUZZOFF, FUZZOFF, FUZZOFF, -FUZZOFF,
     FUZZOFF, FUZZOFF, -FUZZOFF, FUZZOFF, FUZZOFF, FUZZOFF, -FUZZOFF,
@@ -1316,7 +1441,7 @@ function R_DrawFuzzColumn() {
     if (!dc_yl) dc_yl = 1;             // adjust borders, low...
     if (dc_yh === viewheight - 1) dc_yh = viewheight - 2;   // ...and high
     var count = dc_yh - dc_yl;
-    if (count < 0 || count >= SCREENHEIGHT) return;  // JS guard vs C UB (clipped by caller)
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
     if (!fuzzCache) R_BuildFuzzCache();
     // DEVIATION (user-reported "spectres skinny / misplaced in LOW mode"):
     // 1.10 has no fuzz-Low variant at all (r_main.c fuzzcolfunc is always
@@ -1335,8 +1460,8 @@ function R_DrawFuzzColumn() {
         viewbuffer[dest] = px;
         if (detailshift) viewbuffer[dest2] = px;
         if (++fuzzpos === FUZZTABLE) fuzzpos = 0;
-        dest += SCREENWIDTH;
-        if (detailshift) dest2 += SCREENWIDTH;
+        dest += RW;
+        if (detailshift) dest2 += RW;
     } while (count--);
 }
 function R_BuildFuzzCache() {
@@ -1356,7 +1481,7 @@ function R_BuildFuzzCache() {
 }
 function R_DrawTranslatedColumn() {
     var count = dc_yh - dc_yl;
-    if (count < 0 || count >= SCREENHEIGHT) return;  // JS guard vs C UB (clipped by caller)
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
     // DEVIATION (same class as the fuzz fix): gospel never swaps
     // transcolfunc for blocky mode, so translated sprites (MF_TRANSLATION)
     // drew one pixel per half-res column = half width. Double like
@@ -1372,8 +1497,8 @@ function R_DrawTranslatedColumn() {
             dc_translation[dc_source[dc_srcoff + ((frac >> FRACBITS) | 0)]]];
         viewbuffer[dest] = px;
         if (detailshift) viewbuffer[dest2] = px;
-        dest += SCREENWIDTH;
-        if (detailshift) dest2 += SCREENWIDTH;
+        dest += RW;
+        if (detailshift) dest2 += RW;
         frac = (frac + fracstep) | 0;
     } while (count--);
 }
@@ -1381,8 +1506,7 @@ function R_DrawSpan() {
     var xfrac = ds_xfrac, yfrac = ds_yfrac;
     var dest = ylookup[ds_y] + columnofs[ds_x1];
     var count = ds_x2 - ds_x1;
-    if (count < 0 || count >= 2*SCREENWIDTH) return;  // JS guard vs C UB
-    if (count < 0 || count >= 2 * SCREENWIDTH) return;  // JS guard vs C UB
+    if (count < 0 || count >= 2 * RW) return;  // JS guard vs C UB
     var cm = ds_colormap, src = ds_source;
     do {
         var spot = ((((yfrac >> (16 - 6)) & (63 * 64)) + ((xfrac >> 16) & 63)) | 0);
@@ -1407,7 +1531,7 @@ function R_DrawSpanLow() {
     // become delta+1 low-res columns == 2*delta+2 px == the inclusive
     // doubled span [2*x1, 2*x2+1].
     var count = (ds_x2 - ds_x1) >> 1;
-    if (count < 0 || count >= SCREENWIDTH) return;  // JS guard vs C UB
+    if (count < 0 || count >= RW) return;  // JS guard vs C UB
     var cm = ds_colormap, src = ds_source;
     do {
         var spot = ((((yfrac >> (16 - 6)) & (63 * 64)) + ((xfrac >> 16) & 63)) | 0);
@@ -1460,13 +1584,21 @@ var skytexturemid = 100 * FRACUNIT;    // R_InitSkyMap (r_sky.h value)
 //   marks[0]=pad1, marks[1..320]=top[0..319], marks[321]=pad2, marks[322]=pad3,
 //   marks[323..642]=bottom[0..319], marks[643]=pad4.
 var VP_PAD1 = 0, VP_TOP = 1, VP_PAD2 = 321, VP_PAD3 = 322, VP_BOT = 323, VP_PAD4 = 643;
-var VP_SENT = 255;
+// HIGH-RES: marks are Uint16, sentinel 0xffff. Vanilla stores rows in BYTES
+// (sentinel 0xff == closed); at RH > 255 (any scale >= 2) byte marks wrap
+// mod 256 and every plane below row 255 draws garbage. 0xffff preserves the
+// exact stale-closed semantics (unwritten entries and stale pool entries are
+// both sentinel, and the max real row RH <= 65535 can never collide), and
+// is identical to VP_SENT=255 behaviour at scale 1.
+var VP_SENT = 0xffff;
+// HIGH-RES: pad layout + marks width track RW (allocScreenBuffers rewrites
+// VP_PAD2/VP_PAD3/VP_BOT/VP_PAD4; SCREENWIDTH==RW at the scale-1 default).
 function newVisplane() {
-    return { height: 0, picnum: 0, lightlevel: 0, minx: SCREENWIDTH, maxx: -1,
-             marks: new Uint8Array(2 * SCREENWIDTH + 4) };
+    return { height: 0, picnum: 0, lightlevel: 0, minx: RW, maxx: -1,
+             marks: new Uint16Array(2 * RW + 4) };
 }
-function vpTop(pl, x) { return (x >= 0 && x < SCREENWIDTH) ? pl.marks[VP_TOP + x] : VP_SENT; }
-function vpBot(pl, x) { return (x >= 0 && x < SCREENWIDTH) ? pl.marks[VP_BOT + x] : VP_SENT; }
+function vpTop(pl, x) { return (x >= 0 && x < RW) ? pl.marks[VP_TOP + x] : VP_SENT; }
+function vpBot(pl, x) { return (x >= 0 && x < RW) ? pl.marks[VP_BOT + x] : VP_SENT; }
 
 // R_MapPlane (r_plane.c:120)
 function R_MapPlane(y, x1, x2) {
@@ -1527,8 +1659,8 @@ function R_FindPlane(height, picnum, lightlevel) {
     if (visplanes.length === lastvisplane) visplanes.push(newVisplane());
     var pl = visplanes[lastvisplane++];
     pl.height = height; pl.picnum = picnum; pl.lightlevel = lightlevel;
-    pl.minx = SCREENWIDTH; pl.maxx = -1;
-    pl.marks.fill(VP_SENT, VP_TOP, VP_TOP + SCREENWIDTH);  // memset(top,0xff,320)
+    pl.minx = RW; pl.maxx = -1;
+    pl.marks.fill(VP_SENT, VP_TOP, VP_TOP + RW);  // memset(top,0xff,320)
     return pl;
 }
 
@@ -1552,7 +1684,7 @@ function R_CheckPlane(pl, start, stop) {
     npl.height = pl.height; npl.picnum = pl.picnum; npl.lightlevel = pl.lightlevel;
     lastvisplane++;
     npl.minx = start; npl.maxx = stop;
-    npl.marks.fill(VP_SENT, VP_TOP, VP_TOP + SCREENWIDTH);  // memset(top,0xff,320); bottom keeps pool
+    npl.marks.fill(VP_SENT, VP_TOP, VP_TOP + RW);  // memset(top,0xff,320); bottom keeps pool
     return npl;
 }
 
@@ -1600,11 +1732,11 @@ function R_DrawPlanes() {
         // faithful (r_plane.c:438-439): byte writes into the pads, no clamp.
         // top[maxx+1] at maxx==319 -> pad2 (byte, harmless); top[minx-1] at
         // minx==0 -> pad1 (byte, harmless). Neither is ever read back as a mark.
-        if (pl.maxx + 1 >= 0 && pl.maxx + 1 < SCREENWIDTH)
+        if (pl.maxx + 1 >= 0 && pl.maxx + 1 < RW)
             pl.marks[VP_TOP + pl.maxx + 1] = VP_SENT;
-        else if (pl.maxx + 1 === SCREENWIDTH)
+        else if (pl.maxx + 1 === RW)
             pl.marks[VP_PAD2] = VP_SENT;
-        if (pl.minx - 1 >= 0 && pl.minx - 1 < SCREENWIDTH)
+        if (pl.minx - 1 >= 0 && pl.minx - 1 < RW)
             pl.marks[VP_TOP + pl.minx - 1] = VP_SENT;
         else if (pl.minx - 1 === -1)
             pl.marks[VP_PAD1] = VP_SENT;
@@ -2148,7 +2280,7 @@ function R_ScaleFromGlobalAngle(visangle) {
 // arithmetic); wrap a pool offset as an Int16Array view over the same buffer.
 function clipView(v) {
     if (typeof v === 'number')
-        return new Int16Array(openings.buffer, (v + MPOOLBIAS) * 2, SCREENWIDTH);
+        return new Int16Array(openings.buffer, (v + MPOOLBIAS) * 2, RW);
     return v;
 }
 
