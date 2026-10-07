@@ -18,6 +18,7 @@
 // 160*S element-columns x 200*S rows: same per-column dynamics, finer cols.
 (function (W) {
   var WIDTH = 320, PAIRS = 160, HEIGHT = 200;
+  var SC = 1;                      // logical->physical row scale (HEIGHT/200)
   var y = null;                    // per-column drip position (<0: pre-delay)
   var scrStart = null, scrEnd = null;
 
@@ -26,29 +27,39 @@
     WIDTH = width || 320;
     PAIRS = WIDTH >> 1;
     HEIGHT = height || 200;
+    SC = Math.max(1, (HEIGHT / 200) | 0);
     scrStart = start;              // never mutated after init (vanilla)
     scrEnd = end;
     y = new Int32Array(PAIRS);
-    y[0] = -(M_Random() % 16);
+    // y lives in PHYSICAL rows; the vanilla -15..0 random walk is in LOGICAL
+    // rows (SC=1: exact vanilla seed sequence and values).
+    y[0] = -((M_Random() % 16) * SC);
     for (var i = 1; i < PAIRS; i++) {
       var r = (M_Random() % 3) - 1;
-      y[i] = y[i - 1] + r;
+      y[i] = y[i - 1] + r * SC;
       if (y[i] > 0) y[i] = 0;
-      else if (y[i] === -16) y[i] = -15;
+      else if (y[i] === -16 * SC) y[i] = -15 * SC;
     }
   };
 
   // Vanilla screens are 16-bit; its col-major xform packs the 320-px row as
   // 160 elements — one element = 2 screen pixels = TWO adjacent Uint32 RGBA
   // entries here. Copy both entries per element: pixel-identical output.
+  //
+  // HIGH-RES: every vanilla threshold/rate is in LOGICAL rows (accel ends at
+  // row 16, cruise 8 rows/tic). Melt distance in vanilla is a TIME budget, so
+  // at scale S the rates scale with the raster: accel to 16*SC, cruise 8*SC.
+  // S=1 reproduces the vanilla constants exactly. (The y<0 pre-delay stays
+  // +1/tic: it is an RNG-seeded per-column tic delay, not a distance.)
   W.doMelt = function (scr, tics) {
     var done = true;
     while (tics--) {
       for (var i = 0; i < PAIRS; i++) {
         if (y[i] < 0) {
-          y[i]++; done = false;
+          y[i] += SC; done = false;      // HIGH-RES: pre-delay is measured in
+                                         // logical rows too (climb toward 0)
         } else if (y[i] < HEIGHT) {
-          var dy = (y[i] < 16) ? y[i] + 1 : 8;
+          var dy = (y[i] < 16 * SC) ? y[i] + SC : 8 * SC;
           if (y[i] + dy >= HEIGHT) dy = HEIGHT - y[i];
           // (1) end-screen rows y..y+dy-1 of column i drip into dest rows y..
           for (var j = 0; j < dy; j++) {

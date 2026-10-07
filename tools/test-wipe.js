@@ -64,5 +64,27 @@ const mid = vm.runInContext(`(function(){
 check('mid-melt frames mix both screens', mid.midMix, mid);
 check('end-screen coverage grows monotonically', mid.monotonic, mid);
 
+// ---- HIGH-RES: melt DURATION must be resolution-independent. Vanilla drip
+// is a time budget (pre-delay + accel to logical row 16 + 8 logical rows/tic
+// ≈ 40 tics ≈ 1.1 s). f_wipe.js scales the drip rates by SC = RH/200, so a
+// 1280x800 melt must take the same tics as 320x200 (±10%), not 4x longer.
+for (const [S, W_, H_] of [[1, 320, 200], [2, 640, 400], [4, 1280, 800]]) {
+  const r = vm.runInContext(`(function(){
+    var w=${W_}, h=${H_}, N=w*h;
+    var start=new Uint32Array(N).fill(0x11111111), end=new Uint32Array(N).fill(0x22222222);
+    var scr=new Uint32Array(start);
+    Wipe.initMelt(start,end,w,h);
+    var f=0,done=false;
+    while(!done && f<4000){ done=Wipe.doMelt(scr,1); f++; }
+    var allEnd=true;
+    for(var i=0;i<N;i++) if(scr[i]!==0x22222222){allEnd=false;break;}
+    return {f:f, allEnd:allEnd};
+  })()`, ctx);
+  check(`scale ${S}: melt completes fully`, r.allEnd && r.f < 4000, r);
+  if (S === 1) global.base = r.f;
+  check(`scale ${S}: melt duration ~ vanilla (${global.base} vs ${r.f} tics)`,
+    Math.abs(r.f - global.base) <= global.base * 0.1 + 1, { base: global.base, got: r.f });
+}
+
 console.log(failures ? failures + ' FAILURES' : 'wipe OK');
 process.exit(failures ? 1 : 0);
