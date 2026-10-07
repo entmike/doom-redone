@@ -1025,6 +1025,11 @@ function allocScreenBuffers() {
     yslope = new Int32Array(RK);
     distscale = new Int32Array(RW);
     MAXOPENINGS = RW * 64;
+    // HIGH-RES: maskedBase = lastopening - rw_x can go as negative as -rw_x,
+    // and rw_x lives in PHYSICAL space — a fixed 512 headroom breaks the
+    // moment RW > 512 (masked mid-texture writes hit negative offsets).
+    // Track RW (>= vanilla 512 at S=1: byte-identical layout, 640 at 2x).
+    MPOOLBIAS = Math.max(512, RW);
     openings = new Int16Array(MAXOPENINGS + MPOOLBIAS);
     floorclip = new Int16Array(RW);
     ceilingclip = new Int16Array(RW);

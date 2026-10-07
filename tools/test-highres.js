@@ -17,14 +17,15 @@ function check(name, cond, extra) {
   else { failures++; console.log('FAIL -', name, extra === undefined ? '' : JSON.stringify(extra)); }
 }
 
-// Boot engine+game on the real WAD's E1M1 (same seam recipe as test-wad-live).
-function boot(engineSrc) {
+// Boot engine+game on a real WAD map (same seam recipe as test-wad-live).
+function boot(engineSrc, wadName, mapName) {
+  wadName = wadName || 'doom1.wad'; mapName = mapName || 'E1M1';
   const ctx = vm.createContext({ console, Buffer, performance: { now: () => Date.now() } });
   require('./wadboot-host')(ctx);
   vm.runInContext(fs.readFileSync(path.join(root, 'src/tables.js'), 'utf8'), ctx, { filename: 'src/tables.js' });
   vm.runInContext(engineSrc, ctx, { filename: 'engine.js' });
   vm.runInContext(fs.readFileSync(path.join(root, 'src/game.js'), 'utf8'), ctx, { filename: 'game.js' });
-  const buf = fs.readFileSync(path.join(root, 'wads', 'doom1.wad'));
+  const buf = fs.readFileSync(path.join(root, 'wads', wadName));
   ctx.__buf = buf;
   vm.runInContext(`
     globalThis.__buf = new Uint8Array(__buf);
@@ -33,8 +34,8 @@ function boot(engineSrc) {
     var __cache = {}; WadInstall.seedTitleCache(__cache);
     G.loadMap = loadMap;
     SndCall = function(){};
-    G.currentMapJson = __cache['E1M1'];
-    G_InitNew(2, 1, 1);
+    G.currentMapJson = __cache[${JSON.stringify(mapName)}];
+    G_InitNew(2, ${wadName === 'DOOM2.wad' ? 0 : 1}, ${wadName === 'DOOM2.wad' ? 1 : 1});
   `, ctx);
   return ctx;
 }
@@ -113,6 +114,33 @@ try {
 const back = renderAt(ctxNew, 1, 11, 0);
 check('switching back to scale 1 restores the 320x200 frame exactly',
   back.RW === 320 && back.h === n1.h, { back: back.h, first: n1.h });
+
+// ---- MPOOLBIAS must track RW: maskedBase = lastopening - rw_x goes down to
+// -rw_x (PHYSICAL space); a fixed 512 headroom threw 'Start offset -N is
+// outside the bounds of the buffer' on DOOM2 MAP01 grates at 2x (and silently
+// dropped masked-column writes below scale-crash on other maps).
+for (const s of [1, 2, 4]) {
+  run(ctxNew, `setRenderScale(${s}); R_SetViewSize(11,0); R_ExecuteSetViewSize();`);
+  check(`scale ${s}: MPOOLBIAS >= RW`,
+    run(ctxNew, `MPOOLBIAS >= RW`), { bias: run(ctxNew, 'MPOOLBIAS'), RW: run(ctxNew, 'RW') });
+}
+
+// ---- DOOM2 MAP01 at 2x (masked mid textures / grates exercise the openings
+// pool at physical x offsets; the original user-reported crash)
+try {
+  const ctx2 = boot(fs.readFileSync(path.join(root, 'src/engine.js'), 'utf8'),
+    'DOOM2.wad', 'MAP01');
+  const r = JSON.parse(run(ctx2, `(function(){
+    setRenderScale(2); R_SetViewSize(11,0); R_ExecuteSetViewSize();
+    R_RenderPlayerView(G.players[0]);
+    for (var i=0;i<35;i++) G_Ticker();
+    R_RenderPlayerView(G.players[0]);
+    var b = viewbuffer.subarray(0, RW*RH), nb=0;
+    for (var i=0;i<b.length;i++) if (b[i] !== 0xff000000) nb++;
+    return JSON.stringify({RW:RW, nb:nb, n:b.length});
+  })()`));
+  check('DOOM2 MAP01 renders at 2x without throwing', r.RW === 640 && r.nb > r.n * 0.5, r);
+} catch (e) { check('DOOM2 MAP01 renders at 2x without throwing', false, e.message); }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);
