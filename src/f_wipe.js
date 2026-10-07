@@ -12,13 +12,20 @@
 //
 // M_Random comes from engine.js (global), matching f_wipe.c's m_random use.
 // ============================================================================
+// HIGH-RES branch: initMelt optionally takes the PHYSICAL raster size
+// (defaults to vanilla 320x200 — the classic 2-arg call is unchanged,
+// including its exact M_Random burn). At scale S the melt drips over
+// 160*S element-columns x 200*S rows: same per-column dynamics, finer cols.
 (function (W) {
   var WIDTH = 320, PAIRS = 160, HEIGHT = 200;
   var y = null;                    // per-column drip position (<0: pre-delay)
   var scrStart = null, scrEnd = null;
 
   // wipe_initMelt (f_wipe.c): initial column positions, random walk −15..0
-  W.initMelt = function (start, end) {
+  W.initMelt = function (start, end, width, height) {
+    WIDTH = width || 320;
+    PAIRS = WIDTH >> 1;
+    HEIGHT = height || 200;
     scrStart = start;              // never mutated after init (vanilla)
     scrEnd = end;
     y = new Int32Array(PAIRS);

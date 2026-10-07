@@ -10,6 +10,8 @@ const SCREENW = 320, SCREENH = 200, SCALE = 3;
 const DISPLAYH = 240;
 const canvas = document.getElementById('screen');
 canvas.width = SCREENW; canvas.height = SCREENH;      // native res: putImageData blits 1:1
+// HIGH-RES branch: canvas starts at native 320x200; applyResolution() resizes
+// it to the engine's physical raster (RW x RH). CSS aspect is unchanged.
 // CSS size is computed by fitGameCanvas(): always fills the full vertical
 // browser space at the vanilla 320:240 display aspect (letterboxed
 // horizontally only when too wide for the row); upscaling stays pixel-crisp.
@@ -57,13 +59,89 @@ window.addEventListener('keydown', e => {
 // (The old browser css-zoom control is gone; -/= now resize the in-game view
 // window via M_SizeDisplay, handled inside MEN.Responder — m_menu.c:1522.)
 const ctx = canvas.getContext('2d');
-const frameImg = ctx.createImageData(SCREENW, SCREENH);
+let frameImg = ctx.createImageData(SCREENW, SCREENH);
+
+// ---- HIGH-RES compositing --------------------------------------------------
+// The engine renders the 3D view into the PHYSICAL viewbuffer (RW x RH,
+// engine.js). All vanilla-space 2D art (statusbar, HU messages, automap,
+// menus, title/WI/FINALE pages) keeps drawing in vanilla 320x200 space on
+// `screenL`: every module writes engine-global `viewbuffer`, so
+// withOverlay() briefly points that global at screenL, then
+// compositeOverlay() paints screenL's OPAQUE words (packed 0xff...... —
+// PIX_LUT/barLut/lut all set the high byte, so 0x00000000 == untouched)
+// as nearest-neighbour SxS blocks onto the physical buffer. At scale 1
+// this is exactly the old single-buffer pipeline with one cheap copy pass.
+const screenL = new Uint32Array(SCREENW * SCREENH);
+function withOverlay(fn) {
+  const saved = globalThis.viewbuffer;
+  screenL.fill(0);
+  globalThis.viewbuffer = screenL;
+  try { fn(); } finally { globalThis.viewbuffer = saved; }
+}
+function compositeOverlay() {
+  const S = RENDER_SCALE;
+  if (S === 1) {
+    for (let i = 0; i < screenL.length; i++) {
+      const w = screenL[i];
+      if (w) viewbuffer[i] = w;
+    }
+    return;
+  }
+  for (let ly = 0; ly < SCREENH; ly++) {
+    const src = ly * SCREENW;
+    for (let lx = 0; lx < SCREENW; lx++) {
+      const w = screenL[src + lx];
+      if (!w) continue;
+      for (let dy = 0; dy < S; dy++) {
+        let d = (ly * S + dy) * RW + lx * S;
+        for (let dx = 0; dx < S; dx++) viewbuffer[d + dx] = w;
+      }
+    }
+  }
+}
+// Resize the physical side of the host for a new RENDER_SCALE.
+function syncCanvasSize() {
+  canvas.width = RW; canvas.height = RH;
+  canvas.style.imageRendering = 'pixelated';
+  frameImg = ctx.createImageData(RW, RH);
+  wipeScrStart = new Uint32Array(RW * RH);
+  wipeScrEnd = new Uint32Array(RW * RH);
+  fitGameCanvas();
+}
+// The one entry point the side-panel dropdown / ?res= use. Default 1 = the
+// original 320x200 pipeline, byte-identical.
+function applyResolution(s) {
+  s = Math.max(1, Math.min(4, Math.round(+s || 1)));
+  if (wipeActive) {                        // melt would resize mid-drip: hard-cut
+    wipeActive = false;
+    drawState();
+  }
+  setRenderScale(s);                       // engine: marks buffers dirty
+  R_SetViewSize(MEN.screenblocks, MEN.detailLevel);
+  R_ExecuteSetViewSize();                  // reallocs + rebuilds all tables
+  syncCanvasSize();
+  try { localStorage.setItem('doom-redone:renderScale', String(RENDER_SCALE)); }
+  catch (e) { /* private mode */ }
+  const el = document.getElementById('ch-res');
+  if (el) el.value = String(RENDER_SCALE);
+}
+window.applyResolution = applyResolution;
+// Boot default: ?res= beats localStorage beats 1x (original).
+function initResolution() {
+  let s = 1;
+  try {
+    const qs = new URLSearchParams(location.search).get('res');
+    const saved = localStorage.getItem('doom-redone:renderScale');
+    s = +(qs || saved || 1);
+  } catch (e) { s = 1; }
+  applyResolution(s);
+}
 
 // ---- framebuffer: engine draws into Uint32Array(320*200) 'viewbuffer';
 // blit the full 320x200 (view is inset by viewwindowx/y by the renderer).
 function blit() {
   const dst = new Uint32Array(frameImg.data.buffer);
-  dst.set(viewbuffer);
+  dst.set(viewbuffer.subarray(0, RW * RH));
   ctx.putImageData(frameImg, 0, 0);
 }
 
@@ -74,6 +152,9 @@ function blit() {
 let loadProgress = null;           // {label, frac|null, note}
 function drawLoadProgress() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // HIGH-RES: canvas may be the physical RW x RH raster — paint the bar in
+  // 320x200 logical space and let the transform upscale it.
+  if (typeof RW !== 'undefined' && RW > SCREENW) ctx.scale(RW / SCREENW, RH / SCREENH);
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, SCREENW, SCREENH);
   const lp = loadProgress || {};
@@ -137,21 +218,31 @@ let wipeScrEnd = new Uint32Array(SCREENW * SCREENH);
 let wipeRenderedState = null;    // gamestate of the last drawn frame
 function drawState() {
   if (gamestate === 'intermission') {
-    WI.Drawer();                                // WI_Drawer (full screen)
+    // WI owns the whole screen in vanilla 320x200 space -> overlay buffer,
+    // then nearest-upscale the full frame onto the physical raster.
+    withOverlay(WI.Drawer);
+    compositeOverlay();
   } else if (gamestate === 'finale') {
-    FINALE.Drawer();
+    withOverlay(FINALE.Drawer);
+    compositeOverlay();
   } else if (gamestate === 'title') {
-    MEN.Drawer(true);                           // D_PageDrawer + M_Drawer
+    withOverlay(() => MEN.Drawer(true));          // D_PageDrawer + M_Drawer
+    compositeOverlay();
   } else if (window.AM && AM.active()) {
     // d_main.c:240 — AM_Drawer replaces the 3D view; ST_Drawer keeps the bar
     // (st_statusbaron = (!fullscreen) || automapactive), then HU_Drawer adds
-    // the w_title map-name line (hu_stuff.c:491).
-    AM.Drawer();
-    hudRefresh = hudRefresh || AM.takeBarRefresh();  // ST_Responder AM_MSG*
-    HUD.blitToViewbuffer(viewbuffer);
-    HU.HU_Drawer();
-    if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);
+    // the w_title map-name line (hu_stuff.c:491). All vanilla-space: one
+    // logical frame, upscaled whole (automap clears its full frame region).
+    withOverlay(() => {
+      AM.Drawer();
+      hudRefresh = hudRefresh || AM.takeBarRefresh();  // ST_Responder AM_MSG*
+      HUD.blitToViewbuffer(viewbuffer);
+      HU.HU_Drawer();
+      if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);
+    });
+    compositeOverlay();
   } else {
+    // 3D view + border draw at PHYSICAL resolution straight into viewbuffer.
     R_RenderPlayerView(player);
     R_DrawViewBorder();                 // pattern border outside the view
                                         // window. Gospel runs this in
@@ -160,16 +251,18 @@ function drawState() {
                                         // (screens[] persists otherwise);
                                         // our port clears viewbuffer per
                                         // frame, so we redraw it every frame
-                                        // BEFORE HU_Drawer — net visible
-                                        // order matches vanilla: view ->
-                                        // border -> bar -> HU text on top.
+                                        // BEFORE the HUD/HU/menu overlays.
     // st_stuff.c:1110 — if (st_statusbaron) { ... widgets ...; V_CopyRect(BG->FG) }.
-    // st_statusbaron = (!fullscreen) || automapactive (set at d_main.c:246 /
-    // am enter); the automap branch above blits separately. fullscreen here
-    // is d_main.c's static, updated each D_Display as (viewheight == 200).
-    if (viewheight !== 200) HUD.blitToViewbuffer(viewbuffer);
-    HU.HU_Drawer();                     // d_main.c:271 — messages over the view
-    if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);  // M_Drawer over the view
+    // st_statusbaron = (!fullscreen) || automapactive; fullscreen here is
+    // d_main.c's static, updated each D_Display as (viewheight == physical
+    // RH). Bar/messages/menu are vanilla-space art: drawn on the logical
+    // overlay, then composited (upscaled) over the crisp view.
+    withOverlay(() => {
+      if (viewheight !== RH) HUD.blitToViewbuffer(viewbuffer);
+      HU.HU_Drawer();                   // d_main.c:271 — messages over the view
+      if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);
+    });
+    compositeOverlay();
   }
 }
 function wipeTick() {
@@ -184,7 +277,10 @@ function wipeTick() {
   if (tics < 1) return;                         // vanilla: spin until a tic lands
   wipeStart += tics * TICTIME;
   const done = Wipe.doMelt(viewbuffer, tics);
-  if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);  // M_Drawer on top of wipes
+  if (MEN.menuactive || MEN.messageToPrint) {   // M_Drawer on top of wipes
+    withOverlay(() => MEN.Drawer(false));       // HIGH-RES: logical-space art
+    compositeOverlay();                         // composited (upscaled) on top
+  }
   blit();
   if (done) wipeActive = false;
 }
@@ -726,6 +822,12 @@ function fallbackCopy(text, done) {
   // first and never races the big download. Selection hot-loads exactly
   // like the file picker and rewrites ?wad= so RESTART/quit-reload keep
   // the choice. Failures are visible in the placeholder, never silent.
+  // --- render-resolution dropdown (DEVIATION: high-res branch) ------------
+  // Drives the engine's physical raster; 1x = original vanilla 320x200.
+  const chRes = $('ch-res');
+  if (chRes) {
+    chRes.addEventListener('change', () => applyResolution(+chRes.value));
+  }
   const wadList = $('ch-wadlist');
   window.wadListReady = (async () => {
     let names = null;
@@ -1101,6 +1203,7 @@ async function bootTitle() {
   if (typeof viewbuffer === 'undefined') globalThis.viewbuffer = new Uint32Array(SCREENW * SCREENH);
   MEN.Init(menuHooks());
   applySavedSettings();                // M_LoadDefaults (localStorage)
+  initResolution();                    // HIGH-RES: ?res= / saved render scale
   MEN.StartTitle();                    // D_StartTitle: title loop starts next tic
   gamestate = 'title';
   if (mapNameEl) mapNameEl.textContent = '\u00b7 title';
@@ -1158,6 +1261,7 @@ async function boot() {
   await loadTitleAssets();       // menu system needs TITLE even in direct-map mode
   MEN.Init(menuHooks());         // Esc / F1-F10 open the menu even here
   applySavedSettings();          // M_LoadDefaults (localStorage)
+  initResolution();              // HIGH-RES: ?res= / saved render scale
   G.G_InitNew(2, mapEp, mapNum); // sk_medium
   usergame = true;               // G_InitNew: usergame = true
   HUD.ST_init(player);           // st_stuff.c ST_start: fresh face/key/arms widgets
@@ -1456,10 +1560,10 @@ function frame(now) {
         // wipe_StartScreen: the last frame of the OLD state is still in the
         // framebuffer (menu was just closed by the transition — vanilla
         // draws its transition frame menu-free, d_main.c:236-259).
-        wipeScrStart.set(viewbuffer);
+        wipeScrStart.set(viewbuffer.subarray(0, RW * RH));
         drawState();                            // first (and only) new-state frame
-        wipeScrEnd.set(viewbuffer);
-        Wipe.initMelt(wipeScrStart, wipeScrEnd);
+        wipeScrEnd.set(viewbuffer.subarray(0, RW * RH));
+        Wipe.initMelt(wipeScrStart, wipeScrEnd, RW, RH);
         viewbuffer.set(wipeScrStart);           // wipe_EndScreen restores start scr.
         wipeActive = true;
         wipeStart = performance.now() - TICTIME;   // d_main.c:329 wipestart = I_GetTime() - 1
