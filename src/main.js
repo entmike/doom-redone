@@ -231,11 +231,14 @@ function drawState() {
   } else if (window.AM && AM.active()) {
     // d_main.c:240 — AM_Drawer replaces the 3D view; ST_Drawer keeps the bar
     // (st_statusbaron = (!fullscreen) || automapactive), then HU_Drawer adds
-    // the w_title map-name line (hu_stuff.c:491). All vanilla-space: one
-    // logical frame, upscaled whole (automap clears its full frame region).
+    // the w_title map-name line (hu_stuff.c:491).
+    // HIGH-RES: AM_Drawer rasterizes into the PHYSICAL viewbuffer directly
+    // (crisp vector lines at S>1; it fills its whole frame region first, like
+    // vanilla's AM_clearFB). The bar/messages/menu stay vanilla-space art on
+    // the logical overlay, composited over the map rows below.
+    AM.Drawer();
+    hudRefresh = hudRefresh || AM.takeBarRefresh();  // ST_Responder AM_MSG*
     withOverlay(() => {
-      AM.Drawer();
-      hudRefresh = hudRefresh || AM.takeBarRefresh();  // ST_Responder AM_MSG*
       HUD.blitToViewbuffer(viewbuffer);
       HU.HU_Drawer();
       if (MEN.menuactive || MEN.messageToPrint) MEN.Drawer(false);

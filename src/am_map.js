@@ -163,8 +163,11 @@
   function cdiv(a, b) { return (a / b) | 0; }              // C int division: trunc
   function FTOM(x) { return FM((x << 16) | 0, scale_ftom); }
   function MTOF(x) { return FM(x | 0, scale_mtof) >> 16; } // C: signed >>16
-  function CXMTOF(x) { return f_x + MTOF((x | 0) - m_x); }
-  function CYMTOF(y) { return f_y + (f_h - MTOF((y | 0) - m_y)); }
+  // map -> screen. HIGH-RES: output is PHYSICAL px (logical x MS); the
+  // logical MTOF result is identical to vanilla, so geometry lands on the
+  // same logical grid, just S px per logical px.
+  function CXMTOF(x) { return (f_x + MTOF((x | 0) - m_x)) * MS; }
+  function CYMTOF(y) { return (f_y + (f_h - MTOF((y | 0) - m_y))) * MS; }
 
   // ---- scale/location -------------------------------------------------------
   function AM_activateNewScale() {
@@ -365,18 +368,33 @@
   }
 
   // ---- drawing ----------------------------------------------------------------
+  // HIGH-RES: the RASTERIZER works in PHYSICAL pixels; all pan/zoom/window
+  // state stays logical (vanilla 320x168 terms), so zoom levels, pan steps and
+  // world coverage are resolution-independent. MS = render scale snapshot per
+  // draw; FPW/FPH = physical frame size (f_w*MS / f_h*MS — RH-32*S equals
+  // f_h*S exactly). At MS=1 these equal the vanilla constants exactly.
+  // DEVIATION (user-requested, high-res branch): walls/player arrow are drawn
+  // 1 PHYSICAL pixel thick (crisp vectors), not 1 logical pixel blocky.
   var fb = null;                              // viewbuffer alias while drawing
+  var MS = 1, FPW = 320, FPH = 168, STRIDE = 320;
+  function syncRaster() {
+    var s = global.RENDER_SCALE | 0;
+    MS = s > 0 ? s : 1;
+    FPW = f_w * MS; FPH = f_h * MS;
+    STRIDE = (global.RW | 0) || 320;
+  }
   function AM_clearFB(color) {
     var rgb = global.PIX_LUT[color & 255];    // table 0 (fullbright) — FG palette
-    for (var y = 0; y < f_h; y++)
-      fb.fill(rgb, (f_y + y) * 320 + f_x, (f_y + y) * 320 + f_x + f_w);
+    for (var y = 0; y < FPH; y++)
+      fb.fill(rgb, (f_y * MS + y) * STRIDE + f_x * MS,
+              (f_y * MS + y) * STRIDE + f_x * MS + FPW);
   }
 
   var LEFT = 1, RIGHT = 2, BOTTOM = 4, TOP = 8;
   function outcode(oc, mx, my) {
     oc = 0;
-    if (my < 0) oc |= TOP; else if (my >= f_h) oc |= BOTTOM;
-    if (mx < 0) oc |= LEFT; else if (mx >= f_w) oc |= RIGHT;
+    if (my < 0) oc |= TOP; else if (my >= FPH) oc |= BOTTOM;
+    if (mx < 0) oc |= LEFT; else if (mx >= FPW) oc |= RIGHT;
     return oc;
   }
   function AM_clipMline(ml, fl) {
@@ -403,10 +421,10 @@
         tmpx = fl.ax + cdiv(dx * fl.ay, dy); tmpy = 0;
       } else if (outside & BOTTOM) {
         dy = fl.ay - fl.by; dx = fl.bx - fl.ax;
-        tmpx = fl.ax + cdiv(dx * (fl.ay - f_h), dy); tmpy = f_h - 1;
+        tmpx = fl.ax + cdiv(dx * (fl.ay - FPH), dy); tmpy = FPH - 1;
       } else if (outside & RIGHT) {
         dy = fl.by - fl.ay; dx = fl.bx - fl.ax;
-        tmpy = fl.ay + cdiv(dy * (f_w - 1 - fl.ax), dx); tmpx = f_w - 1;
+        tmpy = fl.ay + cdiv(dy * (FPW - 1 - fl.ax), dx); tmpx = FPW - 1;
       } else { // LEFT
         dy = fl.by - fl.ay; dx = fl.bx - fl.ax;
         tmpy = fl.ay + cdiv(dy * (-fl.ax), dx); tmpx = 0;
@@ -425,8 +443,8 @@
 
   function AM_drawFline(fl, color) {
     // vanilla bails (drawing nothing) if either endpoint left the frame
-    if (fl.ax < 0 || fl.ax >= f_w || fl.ay < 0 || fl.ay >= f_h ||
-        fl.bx < 0 || fl.bx >= f_w || fl.by < 0 || fl.by >= f_h) return;
+    if (fl.ax < 0 || fl.ax >= FPW || fl.ay < 0 || fl.ay >= FPH ||
+        fl.bx < 0 || fl.bx >= FPW || fl.by < 0 || fl.by >= FPH) return;
     var rgb = global.PIX_LUT[color & 255];
     var x, y, dx, dy, sx, sy, ax, ay, d;
     dx = fl.bx - fl.ax; ax = 2 * (dx < 0 ? -dx : dx); sx = dx < 0 ? -1 : 1;
@@ -435,7 +453,7 @@
     if (ax > ay) {
       d = ay - (ax >> 1);
       for (;;) {
-        fb[y * 320 + x] = rgb;
+        fb[y * STRIDE + x] = rgb;
         if (x === fl.bx) return;
         if (d >= 0) { y += sy; d -= ax; }
         x += sx; d += ay;
@@ -443,7 +461,7 @@
     } else {
       d = ax - (ay >> 1);
       for (;;) {
-        fb[y * 320 + x] = rgb;
+        fb[y * STRIDE + x] = rgb;
         if (y === fl.by) return;
         if (d >= 0) { x += sx; d -= ay; }
         y += sy; d += ax;
@@ -554,31 +572,41 @@
       if (markpoints[i].x !== -1) {
         var w = 5, h = 6;                            // vanilla hardcodes these
         var fx = CXMTOF(markpoints[i].x), fy = CYMTOF(markpoints[i].y);
-        if (fx >= f_x && fx <= f_w - w && fy >= f_y && fy <= f_h - h && marknums[i]) {
+        if (fx >= f_x * MS && fx <= FPW - w * MS && fy >= f_y * MS && fy <= FPH - h * MS && marknums[i]) {
           var p = marknums[i];
           // V_DrawPatch semantics: x -= leftoffset, y -= topoffset
-          var px0 = fx - p.left, py0 = fy - p.top;
-          for (var yy = 0; yy < p.h; yy++) {
-            var row = (py0 + yy) * 320 + px0;
+          var px0 = fx - p.left * MS, py0 = fy - p.top * MS;
+          for (var yy = 0; yy < p.h; yy++)
             for (var xx = 0; xx < p.w; xx++) {
               var v = p.px[yy * p.w + xx];
-              if (v !== 255) fb[row + xx] = global.PIX_LUT[v];
+              if (v === 255) continue;
+              for (var dy = 0; dy < MS; dy++) {
+                var row = (py0 + yy * MS + dy) * STRIDE + px0 + xx * MS;
+                for (var dx = 0; dx < MS; dx++) fb[row + dx] = global.PIX_LUT[v];
+              }
             }
-          }
         }
       }
     }
   }
 
   function AM_drawCrosshair(color) {
-    fb[(f_w * (f_h + 1)) >> 1] = global.PIX_LUT[color & 255];
+    // HIGH-RES: physical center. Vanilla's (f_w*(f_h+1))>>1 index = logical
+    // (160,84) — the +1 puts it one row below plain center; replicate that
+    // exactly at MS=1, as an MS-px block at the same logical spot beyond.
+    var cx = 160 * MS, cy = ((f_h + 1) >> 1) * MS;
+    for (var dy = 0; dy < MS; dy++)
+      fb.fill(global.PIX_LUT[color & 255],
+              (f_y * MS + cy + dy) * STRIDE + f_x * MS + cx,
+              (f_y * MS + cy + dy) * STRIDE + f_x * MS + cx + MS);
   }
 
   // AM_Drawer (am_map.c:1317) — draws into the shared viewbuffer
   function AM_Drawer() {
     if (!automapactive) return;
-    fb = global.viewbuffer;
+    fb = global.viewbuffer;           // HIGH-RES: PHYSICAL raster now
     if (!fb) return;
+    syncRaster();
     AM_clearFB(BACKGROUND);
     if (grid) AM_drawGrid(GRIDCOLORS);
     AM_drawWalls();
@@ -610,7 +638,9 @@
       return { active: automapactive, follow: followplayer, grid: grid,
                cheating: cheating, marks: markpointnum, big: bigstate,
                scale_mtof: scale_mtof, m_x: m_x, m_y: m_y, m_w: m_w, m_h: m_h,
-               min_scale_mtof: min_scale_mtof, max_scale_mtof: max_scale_mtof };
+               min_scale_mtof: min_scale_mtof, max_scale_mtof: max_scale_mtof,
+               xhairRGB: global.PIX_LUT[XHAIRCOLORS & 255] >>> 0,
+               ms: MS, fpw: FPW, fph: FPH };
     }
   };
 })(typeof window !== 'undefined' ? window : globalThis);

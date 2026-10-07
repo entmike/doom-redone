@@ -178,5 +178,48 @@ const sL2 = AM._state();
 check('re-entry works on new map', AM.active() && sL2.m_w > 0);
 AM.Stop();
 
+// ---- HIGH-RES: automap rasterizes natively into the PHYSICAL raster -------
+// Geometry (pan/zoom/window) must stay identical; only raster density changes.
+const geoBefore = AM._state();
+run('setRenderScale(2); R_SetViewSize(11,0); R_ExecuteSetViewSize();');
+check('engine reallocated to 640x400', run('RW') === 640 && run('RH') === 400 && run('viewbuffer.length') >= 640 * 400);
+AM.Responder(9);                        // (re)enter automap at 2x
+const geoAfter = AM._state();
+check('window/scale state unchanged by render scale',
+  geoAfter.m_w === geoBefore.m_w && geoAfter.scale_mtof === geoBefore.scale_mtof,
+  { w: [geoBefore.m_w, geoAfter.m_w], s: [geoBefore.scale_mtof, geoAfter.scale_mtof] });
+AM.Drawer();
+{
+  const fbv = ctx.viewbuffer, W = 640;
+  const at = (x, y) => fbv[y * W + x];
+  // background fill spans the PHYSICAL frame (640 x 336 = 168*2 rows)
+  // census: the fill color at three frame corners + below-frame untouched
+  let filled = [[1, 1], [638, 1], [1, 334], [638, 334]].every(([x, y]) => at(x, y) !== 0);
+  check('2x automap clears full physical frame', filled,
+    [[1, 1], [638, 1], [1, 334], [638, 334]].map(([x, y]) => at(x, y).toString(16)));
+  // below the frame (statusbar rows) must be untouched by AM
+  check('2x automap leaves bar rows untouched',
+    at(10, 340) === 0 && at(10, 399) === 0, [at(10, 340), at(10, 399)]);
+  // crosshair: logical (160,84) -> physical (320,168) 2x2 block
+  const white = AM._state().xhairRGB;
+  check('2x crosshair lands at physical center block',
+    at(320, 168) === white && at(321, 169) === white && at(322, 168) !== white,
+    [at(320, 168).toString(16), at(321, 169).toString(16)]);
+  // player arrow (WHITE line character) drawn somewhere: pixels that are
+  // neither untouched-0 nor the background fill
+  const bgv = at(1, 1);
+  let nw = 0;
+  for (let i = 0; i < 640 * 336; i++) if (fbv[i] !== 0 && fbv[i] !== bgv) nw++;
+  check('2x automap draws geometry (arrow/walls)', nw > 100, { other: nw });
+}
+// scale-1 crosshair formula regression: exact vanilla index
+run('setRenderScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();');
+ctx.viewbuffer = new Uint32Array(320 * 200);
+AM.Drawer();
+check('scale-1 crosshair at vanilla index (f_w*(f_h+1))>>1',
+  ctx.viewbuffer[(320 * 169) >> 1] === AM._state().xhairRGB,
+  ctx.viewbuffer[(320 * 169) >> 1].toString(16));
+AM.Stop();
+
 console.log(failures ? `${failures} FAILURES` : 'ALL CHECKS PASSED');
 process.exit(failures ? 1 : 0);
