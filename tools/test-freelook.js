@@ -452,6 +452,11 @@ check('main.js wires movementY through R_SetViewPitch',
   /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)/.test(mainSrc));
 check('main.js: freelook toggle flag + ch-freelook wiring + PITCH readout',
   /let freelookEnabled = true;/.test(mainSrc) && /ch-freelook/.test(mainSrc) && /PITCH:/.test(mainSrc));
+check('main.js: keyboard pitch wiring (PageUp/Down held, dt-scaled, blur-safe, scroll-swallowed)',
+  /keys\['PageUp'\]/.test(mainSrc) && /keys\['PageDown'\]/.test(mainSrc) &&
+  /FREELOOK_KEY_PITCH_RATE \* dt/.test(mainSrc) &&
+  /'PageUp','PageDown'\]\.includes/.test(mainSrc) &&
+  /function releaseAllKeys\(\) \{[\s\S]{0,220}keyPitchAt = 0;/.test(mainSrc));
 const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 check('index.html ships the FREELOOK checkbox (checked by default)',
   /id="ch-freelook" checked/.test(htmlSrc));

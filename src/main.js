@@ -245,6 +245,18 @@ function drawState() {
     });
     compositeOverlay();
   } else {
+    // DEVIATION free-look: keyboard pitch (PageUp = up, PageDown = down),
+    // held-impulse per RENDERED frame; menu open suspends it (the mouse path
+    // is likewise inert there — menus release the pointer lock).
+    if (freelookEnabled && typeof viewpitch !== 'undefined') {
+      const kd = (keys['PageUp'] ? 1 : 0) - (keys['PageDown'] ? 1 : 0);
+      if (kd && !(window.MEN && MEN.menuactive)) {
+        const t = performance.now();
+        const dt = keyPitchAt ? Math.min(0.1, (t - keyPitchAt) / 1000) : 0;
+        keyPitchAt = t;
+        if (dt > 0) R_SetViewPitch(viewpitch + kd * FREELOOK_KEY_PITCH_RATE * dt);
+      } else keyPitchAt = 0;
+    } else keyPitchAt = 0;
     // 3D view + border draw at PHYSICAL resolution straight into viewbuffer.
     R_RenderPlayerView(player);
     R_DrawViewBorder();                 // pattern border outside the view
@@ -299,13 +311,14 @@ window.simStats = function () { return { simTic: oldtics }; };
 // ---- input → ticcmd (d_net.h ticcmd_t; g_game.c G_BuildTiccmd values)
 const cmd = { forwardmove: 0, sidemove: 0, angleturn: 0, buttons: 0 };
 const keys = {};
-window.addEventListener('keydown', e => { keys[e.code] = true; if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Tab'].includes(e.code)) e.preventDefault(); });
+window.addEventListener('keydown', e => { keys[e.code] = true; if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Tab','PageUp','PageDown'].includes(e.code)) e.preventDefault(); });
 window.addEventListener('keyup',   e => { keys[e.code] = false; });
 // Losing the window (Alt+Tab etc.) swallows the matching keyups — clear all
 // held-key state, including the strafe modifier tracked outside `keys`.
 function releaseAllKeys() {
   for (const k in keys) keys[k] = false;
   strafeOn = false;
+  keyPitchAt = 0;   // DEVIATION free-look: stale timestamp would spike dt on refocus
 }
 window.addEventListener('blur', releaseAllKeys);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllKeys(); });
@@ -398,6 +411,13 @@ let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
 // horizon re-centers (flag is browser-local, like viewpitch itself).
 let freelookEnabled = true;
 const FREELOOK_PITCH_SWEEP_FRAC = 0.5;
+// DEVIATION free-look: KEYBOARD pitch — PageUp/PageDown as held impulses
+// (free-look without a mouse). Rate is wall-clock (logical rows/second x
+// frame dt), so the feel is identical at any fps; the same R_SetViewPitch
+// clamp and the same FREELOOK checkbox gate apply. A stuck key after
+// window blur would drift forever — blur clears the held state.
+const FREELOOK_KEY_PITCH_RATE = 160;   // logical rows per second held
+let keyPitchAt = 0;                    // timestamp of the last applied frame
 window.addEventListener('mousemove', e => {
   if (document.pointerLockElement !== canvas) return;
   mousex += e.movementX;

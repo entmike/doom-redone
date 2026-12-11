@@ -142,6 +142,27 @@ function ok(name, cond, extra) {
   ok('sway settles EXACTLY to applied rows', end.sway === end.rows && end.rows === lim, end);
   await ev(`R_SetViewPitch(0); 'ok'`); await sleep(300);
 
+  // KEYBOARD pitch: PageUp/PageDown held impulses via trusted CDP key events
+  const key = (type, code, vk) => call('Input.dispatchKeyEvent',
+    { type, code, windowsVirtualKeyCode: vk, key: code });
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);
+  await key('keyDown', 'PageDown', 34); await sleep(400); await key('keyUp', 'PageDown', 34);
+  const vpDown = await ev(`viewpitch`);
+  ok('PageDown held ~400ms pitches down (~-64 rows at 160/s)', vpDown < -30 && vpDown > -95, { vpDown });
+  await key('keyDown', 'PageUp', 33); await sleep(800); await key('keyUp', 'PageUp', 33);
+  const vpUp = await ev(`viewpitch`);
+  ok('PageUp held ~800ms climbs back up', vpUp > vpDown + 60, { vpDown, vpUp });
+  // same checkbox gate as the mouse path
+  await ev(`var b=document.getElementById('ch-freelook'); b.checked=false;
+    b.dispatchEvent(new Event('change')); 'ok'`);
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);
+  await key('keyDown', 'PageDown', 34); await sleep(300); await key('keyUp', 'PageDown', 34);
+  const vpOff = await ev(`viewpitch`);
+  ok('freelook OFF: PageDown ignored (pitch stays 0)', vpOff === 0, { vpOff });
+  await ev(`var b=document.getElementById('ch-freelook'); b.checked=true;
+    b.dispatchEvent(new Event('change')); R_SetViewPitch(0); 'ok'`);
+  await sleep(150);
+
   // no negative pitch leaking into the sim: ticcmds/demos never see viewpitch
   st = await state();
   ok('#hud error strip clean', st.hud.trim() === '', st.hud);
