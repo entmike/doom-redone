@@ -394,11 +394,14 @@ let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
 // to the live horizon limit. Gain: the full pitch traverse (-lim..+lim) is
 // FREELOOK_PITCH_SWEEP_FRAC of a canvas-height mouse sweep, scaled by the
 // same mouseSensitivity factor the X axis uses (default sens 5 => 1.0).
+// The CHEATS-panel checkbox toggles it; off => movementY ignored and the
+// horizon re-centers (flag is browser-local, like viewpitch itself).
+let freelookEnabled = true;
 const FREELOOK_PITCH_SWEEP_FRAC = 0.5;
 window.addEventListener('mousemove', e => {
   if (document.pointerLockElement !== canvas) return;
   mousex += e.movementX;
-  if (typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
+  if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
     const gain = (viewheight / RENDER_SCALE)
       / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
       * (mouseSensitivity + 5) / 10;
@@ -649,7 +652,8 @@ function updateDebugStrip() {
   const p = G.player;
   if (!p || !p.mo || !debugEl) return;
   debugEl.textContent =
-    `X:${(p.mo.x>>16)} Y:${(p.mo.y>>16)} Z:${(p.mo.z>>16)}\n` +
+    `X:${(p.mo.x>>16)} Y:${(p.mo.y>>16)} Z:${(p.mo.z>>16)}  ` +
+    `PITCH:${viewpitch >= 0 ? '+' : ''}${viewpitch.toFixed(0)}\n` +
     `ANG:${((p.mo.angle>>>0)*360/4294967296).toFixed(1)}\u00b0  ` +
     `T:${G.leveltime} (${(G.leveltime/35)|0}s)\n` +
     `KILLS:${p.killcount}/${totalkills||'?'}  ITEMS:${p.itemcount}/${G.totalitems||'?'}  ` +
@@ -719,6 +723,15 @@ function fallbackCopy(text, done) {
     const pl = p();
     pl.cheats ^= CF_NOCLIP;
     pl.message = (pl.cheats & CF_NOCLIP) ? 'No Clipping Mode ON' : 'No Clipping Mode OFF';
+  };
+  // DEVIATION (free-look): CHEATS-section checkbox toggles vertical
+  // mouse-look. Unchecking re-centers the horizon immediately (pitch is
+  // browser-local render state — nothing in the sim depends on it).
+  const flBox = $('ch-freelook');
+  flBox.checked = freelookEnabled;
+  flBox.onchange = () => {
+    freelookEnabled = flBox.checked;
+    if (!freelookEnabled && typeof R_SetViewPitch === 'function') R_SetViewPitch(0);
   };
   // idfa / idkfa (st_stuff.c:563-600): armor 200/2, all weapons+ammo (+keys)
   function arsenal(withKeys) {

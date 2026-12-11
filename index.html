@@ -54,6 +54,11 @@
                 padding: 3px 4px; letter-spacing: 2px; text-transform: lowercase; }
   #cheatpanel .seq input::placeholder { color: #633; letter-spacing: 0; }
   #cheatpanel .seq button { flex: 0 0 auto; }
+  #cheatpanel label.freelook { grid-column: 1 / -1; display: flex; align-items: center;
+    gap: 6px; color: #d99; font-size: 11px; letter-spacing: 1px; cursor: pointer;
+    padding: 2px 4px; border: 1px solid #611; border-radius: 3px; background: #200; }
+  #cheatpanel label.freelook:hover { color: #faa; border-color: #a33; background: #301010; }
+  #cheatpanel label.freelook input { accent-color: #a33; margin: 0; }
   /* external debug strip under the automap: coords/angle/time live here,
      gameplay values (health/ammo/etc.) live in the in-canvas STBAR */
   #debugstrip { color: #d55; font-size: 11px; line-height: 1.5; text-align: left;
@@ -93,6 +98,7 @@
       <button id="ch-kfa" title="kfa — all guns+ammo+keys">KFA</button>
       <button id="ch-choppers" title="iddt-style choppers — chainsaw + invulnerability">CHOPPERS</button>
       <button id="ch-mus" title="play the level's theme">MUSIC</button>
+      <label class="freelook" title="DEVIATION (experimental free-look branch): vertical mouse-look — uncheck to disable and re-center the horizon"><input type="checkbox" id="ch-freelook" checked>FREELOOK</label>
       <span class="seq">
         <input id="ch-behold" maxlength="1" placeholder="behold: v s i r a l" spellcheck="false">
         <button id="ch-mypos" title="idmypos — print position in the HUD message">MYPOS</button>

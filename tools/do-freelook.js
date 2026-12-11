@@ -105,6 +105,27 @@ function ok(name, cond, extra) {
   const a1 = await angle();
   ok('movementX still turns the player (angle changed)', a0 !== a1, { a0, a1 });
 
+  // debug strip readout shows the live pitch
+  await ev(`R_SetViewPitch(30); 'ok'`); await sleep(500);
+  const strip = await ev(`document.getElementById('debugtext').textContent`);
+  ok('debug strip shows PITCH:+30', /PITCH:\+30/.test(strip), strip);
+
+  // CHEATS checkbox: off => movementY ignored + horizon re-centers
+  await ev(`R_SetViewPitch(0); var b=document.getElementById('ch-freelook');
+    b.checked=false; b.dispatchEvent(new Event('change')); b.checked`);
+  await sleep(250);
+  await move(0, -100); await sleep(200);
+  st = await state();
+  ok('freelook OFF: movementY ignored, horizon centered', st.vp === 0 && st.dy === 0, st);
+
+  // back on => input works again
+  await ev(`var b=document.getElementById('ch-freelook');
+    b.checked=true; b.dispatchEvent(new Event('change')); b.checked`);
+  await move(0, -60); await sleep(250);
+  st = await state();
+  ok('freelook ON again: movementY works', Math.abs(st.vp - Math.min(lim, 60 * gain)) < 0.01, st);
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);
+
   // no negative pitch leaking into the sim: ticcmds/demos never see viewpitch
   st = await state();
   ok('#hud error strip clean', st.hud.trim() === '', st.hud);

@@ -221,6 +221,95 @@ for (const [pitch, s] of [[40, 1], [-40, 1], [17, 1], [1000, 1], [40, 2]]) {
   }
 }
 
+// ---- 3c. SKY CLAMP (DEVIATION): free-look up outdoors must NOT tile the
+// 128-row sky panorama. Vanilla's &127 row mask wraps negative texture rows
+// (looking up: frac row = y - pitch < 0) into repeated bands. Fixture: the
+// gen_box_map room with its ceiling patched to F_SKY1 and a real WAD wall
+// texture (BRICKV4 -> STARTAN2, same 8-byte name windows). At pitch +84 the
+// top ~84 rows are clamped to texel row 0 => each sampled column carries a
+// >=60-row CONSTANT-color run from y=0 whose color equals the pitch-0
+// top-row texel (edge replication). The wrap would break the run at y=1
+// (texel (y-84)&127 varies) — that is the teeth. Plus A/B: the pitch-0 box
+// frame must be byte-identical to the PRE-BRANCH engine (frac is never
+// negative at pitch 0, so the clamped pass must be a no-op there).
+let boxOk = false;
+{
+  const boxPath = '/tmp/freelook-box.json';
+  try {
+    execSync(`python3 ${JSON.stringify(path.join(root, 'tools/gen_box_map.py'))} ${JSON.stringify(boxPath)}`, { stdio: 'pipe' });
+    const bj = JSON.parse(fs.readFileSync(boxPath, 'utf8'));
+    const submit = (b64, recSize, expect, replace, offsets) => {
+      const b = Buffer.from(b64, 'base64');
+      let hits = 0;
+      for (let o = 0; o + recSize <= b.length; o += recSize)
+        for (const off of offsets) {
+          const at = o + off;
+          if (b.slice(at, at + 8).equals(expect)) { replace.copy(b, at); hits++; }
+        }
+      return [b.toString('base64'), hits];
+    };
+    const F72 = Buffer.from('FLOOR7_2', 'latin1');
+    const SKYN = Buffer.concat([Buffer.from('F_SKY1', 'latin1'), Buffer.alloc(2)]);
+    const BRK = Buffer.from('BRICKV4\0', 'latin1');
+    const STA = Buffer.from('STARTAN2', 'latin1');
+    const [sectB64, ceilHits] = submit(bj.lumps.SECTORS, 26, F72, SKYN, [12]);
+    const [sideB64, wallHits] = submit(bj.lumps.SIDEDEFS, 30, BRK, STA, [4, 12, 20]);
+    if (!ceilHits || !wallHits) throw new Error(`patch hits ceil=${ceilHits} wall=${wallHits}`);
+    bj.lumps.SECTORS = sectB64; bj.lumps.SIDEDEFS = sideB64;
+    ctxNew.__box = JSON.stringify(bj);
+    boxOk = true;
+  } catch (e) { console.log('note - sky box fixture unavailable: ' + e.message); }
+}
+
+const skyBoxRender = (c, pitchExpr) => JSON.parse(run(c, `(function(){
+  G.currentMapJson = JSON.parse(__box); G_InitNew(2, 1, 1);
+  if (typeof R_SetViewPitch === 'function') R_SetViewPitch(${pitchExpr});
+  setRenderScale(1); R_SetViewSize(11, 0); R_ExecuteSetViewSize();
+  R_RenderPlayerView(G.players[0]);
+  var b = viewbuffer.subarray(0, RW * RH), h = 0;
+  for (var i = 0; i < b.length; i++) h = (Math.imul(h, 31) + (b[i] >>> 0)) | 0;
+  return JSON.stringify({h:h});
+})()`));
+
+if (boxOk) {
+  // old-engine A/B on the sky box (pitch-0 identity of the sky pass)
+  if (oldSrc) {
+    const oldCtx = boot(oldSrc);
+    oldCtx.__box = ctxNew.__box;
+    const ho2 = skyBoxRender(oldCtx, 0);
+    const hn2 = skyBoxRender(ctxNew, 0);
+    check('sky box pitch-0 frame BYTE-IDENTICAL to pre-branch engine (clamp is a no-op at 0)',
+      ho2.h === hn2.h, { old: ho2.h, new: hn2.h });
+  }
+  const sky = JSON.parse(run(ctxNew, `(function(){
+    G.currentMapJson = JSON.parse(__box); G_InitNew(2, 1, 1);
+    for (var i = 0; i < 5; i++) G_Ticker();     // settle viewz
+    setRenderScale(1);
+    R_SetViewPitch(0); R_SetViewSize(11, 0); R_ExecuteSetViewSize();
+    R_RenderPlayerView(G.players[0]);
+    var A = Uint32Array.from(viewbuffer.subarray(0, RW * RH));
+    R_SetViewPitch(84); R_RenderPlayerView(G.players[0]);
+    var B = Uint32Array.from(viewbuffer.subarray(0, RW * RH));
+    var out = {rows: pitchRowsApplied, cols: []};
+    var xs = [100, 160, 220];
+    for (var k = 0; k < xs.length; k++) {
+      var x = xs[k], run = 1;
+      while (run < RH && B[run * RW + x] === B[x]) run++;
+      out.cols.push({x: x, run: run, edgeEq: B[x] === A[x],
+        top: B[x] >>> 0, top0: A[x] >>> 0});
+    }
+    R_SetViewPitch(0);
+    return JSON.stringify(out);
+  })()`));
+  check('sky fixture: pitch folded to 84 rows', sky.rows === 84, sky);
+  for (const c of sky.cols) {
+    check(`sky @x=${c.x}: constant clamped run from y=0 (${c.run} rows; &127 wrap would break it at y=1)`,
+      c.run >= 60, c);
+    check(`sky @x=${c.x}: run color == true row-0 texel (edge replication == pitch-0 top row)`,
+      c.edgeEq === true, c);
+  }
+}
+
 // ---- 4. anchors, clamps, NaN, scale-independence (no render needed)
 const anchors = JSON.parse(run(ctxNew, `(function(){
   R_SetViewPitch(0); setRenderScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
@@ -296,6 +385,13 @@ check('p_saveg.js never references viewpitch (saves untouched)', !saveSrc.includ
 const mainSrc = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
 check('main.js wires movementY through R_SetViewPitch',
   /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)/.test(mainSrc));
+check('main.js: freelook toggle flag + ch-freelook wiring + PITCH readout',
+  /let freelookEnabled = true;/.test(mainSrc) && /ch-freelook/.test(mainSrc) && /PITCH:/.test(mainSrc));
+const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+check('index.html ships the FREELOOK checkbox (checked by default)',
+  /id="ch-freelook" checked/.test(htmlSrc));
+check('engine sky pass uses the clamped column (R_DrawColumnSky)',
+  /R_DrawColumnSky\(\);   \/\/ DEVIATION free-look: clamped sky rows/.test(newSrc));
 check('DEVIATION tags present (engine + main)',
   newSrc.includes('DEVIATION (free-look') && mainSrc.includes('DEVIATION (free-look'));
 

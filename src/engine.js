@@ -1484,6 +1484,37 @@ function R_DrawColumnLow() {
     } while (count--);
 }
 
+// DEVIATION free-look: sky variant of R_DrawColumn. Vanilla masks the
+// texture row with &127 (the 128-wide wall quirk); for the SKY panorama
+// that WRAPS the 128-row column vertically once free-look pitch pushes
+// negative texture rows on-screen (looking up: frac row = y - pitch < 0),
+// tiling the sky with repeated bands. Here NEGATIVE rows clamp to row 0
+// (edge-replicate: the zenith reads as stretched top-row color, no seam),
+// while rows >= 0 keep the vanilla &127 wrap EXACTLY — so pitch-0 sky is
+// byte-identical to R_DrawColumn (frac is never negative at pitch 0).
+// Handles detailshift pair-writes like R_DrawColumnLow (the sky branch
+// used to ride colfunc(), which is the LOW variant in blocky mode).
+function R_DrawColumnSky() {
+    var count = dc_yh - dc_yl;
+    if (count < 0 || count >= RH) return;
+    var fracstep = dc_iscale;
+    var frac = (dc_texturemid + (dc_yl - centery) * fracstep) | 0;
+    var src = dc_source, off = dc_srcoff, cm = dc_colormap;
+    var dx = detailshift ? dc_x << 1 : dc_x;
+    var dest = ylookup[dc_yl] + columnofs[dx];
+    var dest2 = detailshift ? ylookup[dc_yl] + columnofs[dx + 1] : -1;
+    do {
+        var t = frac >> FRACBITS;
+        if (t < 0) t = 0; else t &= 127;
+        var px = PIX_LUT[(cm + (src[off + t] & 0xff)) >>> 0];
+        viewbuffer[dest] = px;
+        if (detailshift) viewbuffer[dest2] = px;
+        dest += RW;
+        if (detailshift) dest2 += RW;
+        frac = (frac + fracstep) | 0;
+    } while (count--);
+}
+
 // Fuzz = palette-based dither (r_draw.c:285): copy a neighbour column pixel
 // (±320 px == one screen column) and re-look it up through colormap table 6
 // ("a bit brighter than average"). No alpha anywhere in 1.10 (§16). The C
@@ -1785,7 +1816,7 @@ function R_DrawPlanes() {
                     dc_x = x;
                     var c = R_GetColumn(skytexture, angle);
                     dc_source = c[0]; dc_srcoff = c[1];
-                    colfunc();
+                    R_DrawColumnSky();   // DEVIATION free-look: clamped sky rows
                 }
             }
             continue;
