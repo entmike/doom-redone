@@ -494,6 +494,7 @@ function loadMap(jsonObj) {
     // local render state — never in a ticcmd, never in a savegame.
     viewpitch = 0;
     pitchRowsApplied = null;
+    pitchSway = 0;          // sway resets with it (rest == exact pin)
     R_InitData();
     R_InitColormaps();
     R_InitTranslationTables();
@@ -1085,6 +1086,15 @@ var scaledviewwidth = 0, viewheight = 0, viewwidth = 0, detailshift = 0;
 var viewpitch = 0;
 var centeryBase = 0, centeryfracBase = 0, yslopeNumBase = 0;
 var pitchRowsApplied = null;      // physical rows folded in; null = (re)apply
+// DEVIATION free-look (weapon sway): the pin correction in R_DrawPSprite
+// eases toward pitchRowsApplied instead of snapping, so a fast flick leaves
+// the gun trailing a few rows and it catches up in ~100ms (weight, not
+// glass). At REST pitchSway === pitchRowsApplied EXACTLY (snap below the
+// epsilon), so the pinned-frame gates and the pitch-0 A/B stay byte-exact.
+// K is per RENDERED frame (SetupFrame rate), not per tic.
+var pitchSway = 0;
+var FREELOOK_SWAY_K = 0.25;        // ease fraction per frame
+var FREELOOK_SWAY_MAXLAG = 8;      // max on-screen droop, LOGICAL rows (x SCALE)
 var setblocks = 11, setdetail = 0, setsizeneeded = true;
 var centerx = 0, centery = 0, centerxfrac = 0, centeryfrac = 0, projection = 0;
 var framecount = 0;
@@ -1389,6 +1399,19 @@ function R_UpdatePitch() {
     }
 }
 
+// DEVIATION free-look (weapon sway): ease the pin target one frame toward
+// the applied rows. The lag (rows - sway) IS the gun's on-screen droop (an
+// incomplete pin cancellation, see R_DrawPSprite), capped there at
+// FREELOOK_SWAY_MAXLAG*RENDER_SCALE physical rows so a giant flick can never
+// throw the gun off-screen. Snaps to the target within a quarter row so held
+// pitches are pixel-exact at rest.
+function R_UpdateSway() {
+    if (pitchRowsApplied === null) { pitchSway = 0; return; }
+    var d = pitchRowsApplied - pitchSway;
+    pitchSway = (d > -0.25 && d < 0.25) ? pitchRowsApplied
+             : pitchSway + d * FREELOOK_SWAY_K;
+}
+
 // DEVIATION free-look input seam (main.js mousemove): clamps the accumulator
 // to the live horizon limit so it cannot run away past the render clamp
 // (clamp-and-reverse would otherwise feel dead until the excess is re-crossed).
@@ -1415,6 +1438,7 @@ function R_SetupFrame(player) {
     extralight = player.extralight | 0;
     viewz = player.viewz;
     R_UpdatePitch();     // DEVIATION free-look (exact no-op while pitch is 0)
+    R_UpdateSway();      // DEVIATION free-look: weapon-sway ease (runs every frame)
     viewsin = finesine[viewangle >>> ANGLETOFINESHIFT];
     viewcos = finecosine[viewangle >>> ANGLETOFINESHIFT];
     if (player.fixedcolormap) {
@@ -2861,17 +2885,25 @@ function R_DrawPSprite(psp) {
     vis.mobjflags = 0;
     vis.texturemid = ((BASEYCENTER << FRACBITS) + FRACUNIT / 2 -
         (psp.sy - spritetopoffset[lump])) | 0;
-    // DEVIATION free-look (ZDoom-style pin): R_DrawVisSprite anchors the top
-    // row at centeryfrac, which R_UpdatePitch shifts with the view — a
-    // welded gun would slide up/off-screen at full look-down/up. Adding the
+    // DEVIATION free-look (ZDoom-style pin + sway): R_DrawVisSprite anchors
+    // the top row at centeryfrac, which R_UpdatePitch shifts with the view —
+    // a welded gun would slide up/off-screen at full look-down/up. Adding the
     // pitch offset BACK (rows*FRACUNIT/RENDER_SCALE == the centeryfrac delta
     // expressed in yscale units, yscale == pspritescale<<detailshift ==
     // FU*RENDER_SCALE) cancels it exactly, so the weapon stays pinned to the
     // bottom of the screen while the world tilts. World sprites keep
     // translating with the view (R_ProjectSprite untouched); only psprites
     // pin. At pitch 0 the correction is +0 — byte-identical to vanilla.
+    // SWAY (DEVIATION): the correction uses the EASED pin target instead of
+    // the raw rows — the residual lag (rows - sway, clamped to
+    // ±FREELOOK_SWAY_MAXLAG*RENDER_SCALE physical rows) is exactly how far
+    // the gun trails its pinned position during a flick; at rest lag is 0 and
+    // this reduces to the raw pinned correction, bit for bit.
+    var lag = pitchRowsApplied - pitchSway;
+    var maxLag = FREELOOK_SWAY_MAXLAG * RENDER_SCALE;
+    if (lag > maxLag) lag = maxLag; else if (lag < -maxLag) lag = -maxLag;
     vis.texturemid = (vis.texturemid +
-        ((pitchRowsApplied * FRACUNIT / RENDER_SCALE) | 0)) | 0;
+        (((pitchRowsApplied - lag) * FRACUNIT / RENDER_SCALE) | 0)) | 0;
     vis.x1 = x1 < 0 ? 0 : x1;
     vis.x2 = x2 >= viewwidth ? viewwidth - 1 : x2;
     vis.scale = (pspritescale << detailshift) | 0;

@@ -164,6 +164,7 @@ for (const [pitch, s] of [[40, 1], [-40, 1], [17, 1], [1000, 1], [40, 2]]) {
       pl.psprites = withGun ? save : [];
       R_SetViewPitch(pitch);
       R_SetViewSize(11, 0); R_ExecuteSetViewSize();
+      for (var si = 0; si < 30; si++) R_SetupFrame(pl);  // settle sway to exact rest
       R_RenderPlayerView(pl);
       return Uint32Array.from(viewbuffer.subarray(0, RW * RH));
     }
@@ -310,6 +311,70 @@ if (boxOk) {
   }
 }
 
+// ---- 3d. WEAPON SWAY (DEVIATION): the pin correction eases toward the
+// applied rows (R_UpdateSway, K=0.25/frame, snap <0.25 rows), so a flick
+// leaves the gun trailing up to FREELOOK_SWAY_MAXLAG*SCALE rows and a held
+// pitch settles to the EXACT pinned frame. Asserts: exact single-frame ease
+// (0 -> 80 gives sway 20.0), monotone with no overshoot, exact settle, and
+// the end-to-end droop: one frame after an 80-row jump the gun silhouette
+// sits exactly maxLag (8, scale 1) rows BELOW its flat position; 30 frames
+// later it is back on it. Without sway the first render would already be
+// settled and the mid-flick check fails — that is the teeth.
+{
+  const sway = JSON.parse(run(ctxNew, `(function(){
+    setRenderScale(1);
+    var pl = G.players[0];
+    for (var i = 0; i < 40; i++) G_Ticker();           // raise pistol (same fixture as 3b)
+    var save = pl.psprites;
+    function settle(n) { for (var k = 0; k < n; k++) R_SetupFrame(pl); }
+    var out = {};
+    R_SetViewPitch(0); R_SetViewSize(11, 0); R_ExecuteSetViewSize(); settle(30);
+    out.rest = {sway: pitchSway, rows: pitchRowsApplied};
+    R_SetViewPitch(80);
+    R_SetupFrame(pl);                                   // fold rows=80; ease one frame
+    out.step1 = pitchSway;                              // exactly 80*K == 20
+    var mono = true, over = false, prev = pitchSway;
+    for (var k2 = 0; k2 < 30; k2++) {
+      R_SetupFrame(pl);
+      if (pitchSway < prev) mono = false;
+      if (pitchSway > 80) over = true;
+      prev = pitchSway;
+    }
+    out.settled = pitchSway;                            // EXACTLY 80 (snap)
+    out.monotone = mono; out.noOvershoot = !over;
+    // end-to-end droop proof via the gun's drawn silhouette
+    function gunTop() {
+      pl.psprites = save;
+      R_RenderPlayerView(pl);
+      var w = Uint32Array.from(viewbuffer.subarray(0, RW * RH));
+      pl.psprites = [];
+      R_RenderPlayerView(pl);
+      var n2 = Uint32Array.from(viewbuffer.subarray(0, RW * RH));
+      pl.psprites = save;
+      var y0 = 1e9;
+      for (var i2 = 0; i2 < w.length; i2++) if (w[i2] !== n2[i2]) {
+        var y = (i2 / RW) | 0; if (y < y0) y0 = y;
+      }
+      return y0;
+    }
+    R_SetViewPitch(0); settle(30);
+    out.flatTop = gunTop();
+    R_SetViewPitch(80); R_SetupFrame(pl);               // one frame of lag (gap 80 -> cap 8)
+    out.midFlickTop = gunTop();
+    settle(30);
+    out.settledTop = gunTop();
+    R_SetViewPitch(0); settle(30);
+    return JSON.stringify(out);
+  })()`));
+  check('sway rest: sway==rows==0 exact', sway.rest.sway === 0 && sway.rest.rows === 0, sway.rest);
+  check('sway single-frame ease 0->80 == 20 exactly (K=0.25)', sway.step1 === 20, sway);
+  check('sway monotone, no overshoot past target', sway.monotone === true && sway.noOvershoot === true, sway);
+  check('held pitch settles to EXACT applied rows (snap)', sway.settled === 80, sway);
+  check(`mid-flick gun droops exactly maxLag rows (flat ${sway.flatTop} -> flick ${sway.midFlickTop})`,
+    sway.midFlickTop === sway.flatTop + 8, sway);
+  check('settled gun row == flat-pitch gun row (pin invariant intact at rest)',
+    sway.settledTop === sway.flatTop, sway);
+}
 // ---- 4. anchors, clamps, NaN, scale-independence (no render needed)
 const anchors = JSON.parse(run(ctxNew, `(function(){
   R_SetViewPitch(0); setRenderScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
@@ -392,6 +457,9 @@ check('index.html ships the FREELOOK checkbox (checked by default)',
   /id="ch-freelook" checked/.test(htmlSrc));
 check('engine sky pass uses the clamped column (R_DrawColumnSky)',
   /R_DrawColumnSky\(\);   \/\/ DEVIATION free-look: clamped sky rows/.test(newSrc));
+check('engine: sway ease hooked into R_SetupFrame (every rendered frame)',
+  /R_UpdatePitch\(\);[\s\S]{0,120}R_UpdateSway\(\);/.test(newSrc) &&
+  /function R_UpdateSway\(\)/.test(newSrc));
 check('DEVIATION tags present (engine + main)',
   newSrc.includes('DEVIATION (free-look') && mainSrc.includes('DEVIATION (free-look'));
 

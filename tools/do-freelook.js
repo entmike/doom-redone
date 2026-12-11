@@ -126,6 +126,22 @@ function ok(name, cond, extra) {
   ok('freelook ON again: movementY works', Math.abs(st.vp - Math.min(lim, 60 * gain)) < 0.01, st);
   await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);
 
+  // weapon sway: a hard flick must leave the gun TRAILING, then settle EXACTLY
+  await ev(`R_SetViewPitch(0); pitchSway = 0; 'ok'`); await sleep(120);
+  await move(0, -3000);                          // hard up-flick -> clamps to +lim
+  let mid = null;
+  for (let i = 0; i < 25; i++) {
+    await sleep(40);
+    mid = JSON.parse(await ev(`JSON.stringify({sway: pitchSway, rows: pitchRowsApplied})`));
+    if (mid.rows === lim) break;
+  }
+  ok('sway: rows folded to +lim after flick', mid.rows === lim, mid);
+  ok('sway lags mid-flick (gun trails the pinned position)', mid.sway < mid.rows, mid);
+  await sleep(1000);                             // ease complete (~21 frames worst case)
+  const end = JSON.parse(await ev(`JSON.stringify({sway: pitchSway, rows: pitchRowsApplied})`));
+  ok('sway settles EXACTLY to applied rows', end.sway === end.rows && end.rows === lim, end);
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(300);
+
   // no negative pitch leaking into the sim: ticcmds/demos never see viewpitch
   st = await state();
   ok('#hud error strip clean', st.hud.trim() === '', st.hud);
