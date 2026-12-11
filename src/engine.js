@@ -489,6 +489,11 @@ function name8(bytes, off) {
 }
 
 function loadMap(jsonObj) {
+    // DEVIATION free-look: every level load (new game, warp, next-level,
+    // hot WAD swap, demo start) re-centers the horizon. Pitch is browser-
+    // local render state — never in a ticcmd, never in a savegame.
+    viewpitch = 0;
+    pitchRowsApplied = null;
     R_InitData();
     R_InitColormaps();
     R_InitTranslationTables();
@@ -1068,6 +1073,18 @@ var ylookup = new Int32Array(SCREENHEIGHT);
 var columnofs = new Int32Array(SCREENWIDTH);
 var viewwindowx = 0, viewwindowy = 0;
 var scaledviewwidth = 0, viewheight = 0, viewwidth = 0, detailshift = 0;
+// DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
+// NO pitch — the camera is a fixed horizon. viewpitch is browser-local render
+// state in LOGICAL rows (+ = look UP, image slides DOWN): R_UpdatePitch folds
+// it into the THREE anchors that place everything vertical — centery/
+// centeryfrac (wall + sprite projection and column texture sampling) and the
+// yslope horizon (floor/ceiling plane distance). That is a pure off-axis
+// shift of the vanilla projection, not a rotation. Never touches ticcmds:
+// demos, netplay, RNG order and saves are untouched. main.js resets it on
+// every level load.
+var viewpitch = 0;
+var centeryBase = 0, centeryfracBase = 0, yslopeNumBase = 0;
+var pitchRowsApplied = null;      // physical rows folded in; null = (re)apply
 var setblocks = 11, setdetail = 0, setsizeneeded = true;
 var centerx = 0, centery = 0, centerxfrac = 0, centeryfrac = 0, projection = 0;
 var framecount = 0;
@@ -1137,6 +1154,12 @@ function R_ExecuteSetViewSize() {
     centerx = viewwidth / 2 | 0;
     centerxfrac = centerx << FRACBITS;
     centeryfrac = centery << FRACBITS;
+    // DEVIATION free-look: remember the VANILLA anchors (no pitch folded in)
+    // so R_UpdatePitch can shift/unshift without drift; any geometry change
+    // marks the applied pitch stale so it re-folds against the new base.
+    centeryBase = centery; centeryfracBase = centeryfrac;
+    yslopeNumBase = (viewwidth << detailshift) / 2 * FRACUNIT;
+    pitchRowsApplied = null;
     projection = centerxfrac;
     colfunc = basecolfunc = detailshift ? R_DrawColumnLow : R_DrawColumn;
     fuzzcolfunc = R_DrawFuzzColumn;    // 1.10: NO fuzz-low variant
@@ -1150,7 +1173,7 @@ function R_ExecuteSetViewSize() {
     for (i = 0; i < viewheight; i++) {
         dy = (((i - viewheight / 2) << FRACBITS) + FRACUNIT / 2) | 0;
         dy = dy < 0 ? -dy : dy;
-        yslope[i] = FixedDiv((viewwidth << detailshift) / 2 * FRACUNIT, dy);
+        yslope[i] = FixedDiv(yslopeNumBase, dy);   // == (viewwidth<<detailshift)/2*FRACUNIT
     }
     for (i = 0; i < viewwidth; i++) {
         cosadj = finecosine[xtoviewangle[i] >>> ANGLETOFINESHIFT];
@@ -1341,6 +1364,41 @@ function R_InitTextureMapping() {
 // `colormaps` (table 0 = bright full map? NO — table 32 is the fullbright
 // map in COLORMAP lump order: 0..31 shades, 32 inverse? see r_data note);
 // we follow the WAD convention ASSETS.colormaps ships: 32 = fullbright.
+// DEVIATION free-look: fold viewpitch (LOGICAL rows, + = look up) into the
+// render geometry. The shift in PHYSICAL rows is round(pitch * RENDER_SCALE),
+// so the same visual angle results at every render scale; it is clamped so
+// the horizon never leaves the view (|rows| <= viewheight/2). Called every
+// frame from R_SetupFrame; the yslope rebuild only runs when the applied rows
+// actually change. At pitch 0 this reproduces the vanilla anchors and table
+// EXACTLY (same formulas R_ExecuteSetViewSize built them with).
+function R_UpdatePitch() {
+    var p = +viewpitch;
+    if (!isFinite(p)) p = 0;
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;   // logical-row clamp
+    if (p > lim) p = lim; else if (p < -lim) p = -lim;
+    var rows = Math.round(p * RENDER_SCALE) | 0;     // physical rows
+    if (rows === pitchRowsApplied) return;
+    pitchRowsApplied = rows;
+    centery = centeryBase + rows;
+    centeryfrac = centery << FRACBITS;
+    var horizon = (viewheight / 2) + rows;           // physical horizon row
+    for (var i = 0; i < viewheight; i++) {
+        var dy = (((i - horizon) << FRACBITS) + FRACUNIT / 2) | 0;
+        dy = dy < 0 ? -dy : dy;
+        yslope[i] = FixedDiv(yslopeNumBase, dy);
+    }
+}
+
+// DEVIATION free-look input seam (main.js mousemove): clamps the accumulator
+// to the live horizon limit so it cannot run away past the render clamp
+// (clamp-and-reverse would otherwise feel dead until the excess is re-crossed).
+function R_SetViewPitch(p) {
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;
+    p = +p;
+    if (!isFinite(p)) p = 0;
+    viewpitch = p > lim ? lim : (p < -lim ? -lim : p);
+}
+
 function R_SetupFrame(player) {
     var i;
     // Adapter: ARCHITECTURE's synthetic viewplayer carries x/y/angle on the
@@ -1356,6 +1414,7 @@ function R_SetupFrame(player) {
     viewangle = (((player.mo && player.mo.angle !== undefined ? player.mo.angle : player.angle) >>> 0) + viewangleoffset) >>> 0;
     extralight = player.extralight | 0;
     viewz = player.viewz;
+    R_UpdatePitch();     // DEVIATION free-look (exact no-op while pitch is 0)
     viewsin = finesine[viewangle >>> ANGLETOFINESHIFT];
     viewcos = finecosine[viewangle >>> ANGLETOFINESHIFT];
     if (player.fixedcolormap) {

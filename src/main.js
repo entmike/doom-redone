@@ -388,8 +388,22 @@ const keyQueue = [];
 let mousex = 0;
 let mouseSensitivity = 5;        // defaults.h default
 let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
+// DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
+// no pitch input at all; while pointer-locked, movementY drives engine
+// viewpitch (logical rows; + = look up) through R_SetViewPitch, which clamps
+// to the live horizon limit. Gain: the full pitch traverse (-lim..+lim) is
+// FREELOOK_PITCH_SWEEP_FRAC of a canvas-height mouse sweep, scaled by the
+// same mouseSensitivity factor the X axis uses (default sens 5 => 1.0).
+const FREELOOK_PITCH_SWEEP_FRAC = 0.5;
 window.addEventListener('mousemove', e => {
-  if (document.pointerLockElement === canvas) mousex += e.movementX;
+  if (document.pointerLockElement !== canvas) return;
+  mousex += e.movementX;
+  if (typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
+    const gain = (viewheight / RENDER_SCALE)
+      / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
+      * (mouseSensitivity + 5) / 10;
+    R_SetViewPitch(viewpitch - e.movementY * gain);
+  }
 });
 canvas.addEventListener('click', () => {
   if (window.Snd) Snd.unlock();              // AudioContext gesture unlock

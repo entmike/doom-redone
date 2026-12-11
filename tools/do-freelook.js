@@ -1,0 +1,115 @@
+// do-freelook.js — live gate for the FREE-LOOK deviation (DEVIATION: vanilla
+// 1.10 has no pitch input at all). Boots E1M1 on the dev server, takes real
+// pointer lock, and drives the port's mousemove handler with synthetic
+// movementY/movementX events (movementX/Y are prototype getters — shadowed
+// per-instance with defineProperty). Asserts the input seam end-to-end:
+//   - movementY shifts viewpitch by the documented gain (canvas-relative,
+//     sensitivity-scaled) and centery folds by exactly round(pitch*scale)
+//   - the accumulator clamps at +/-lim both directions
+//   - movementX turning still works through the restructured handler
+//   - zero page exceptions, clean #hud error strip
+//   - screenshots at pitch 0 / +60 / -60 for pixel-level eyeballing
+// Run: bash tools/launch-probe-chrome.sh  (then)  node tools/do-freelook.js
+const http = require('http');
+const fs = require('fs');
+const SCRATCH = process.env.HOME + '/.hermes/cache/scratch';
+function getJSON(p) { return new Promise((res, rej) => { http.get({ host: '127.0.0.1', port: 9333, path: p }, r => { let b = ''; r.on('data', d => b += d); r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { rej(e); } }); }).on('error', rej); }); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let fails = 0;
+function ok(name, cond, extra) {
+  console.log((cond ? 'ok   - ' : 'FAIL - ') + name + (cond || extra === undefined ? '' : ' ' + JSON.stringify(extra)));
+  if (!cond) fails++;
+}
+(async () => {
+  const list = await getJSON('/json');
+  const page = list.find(t => t.type === 'page');
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise(r => (ws.onopen = r));
+  let id = 0; const pend = new Map(); const errors = [];
+  ws.onmessage = e => {
+    const j = JSON.parse(e.data);
+    if (j.id && pend.has(j.id)) { pend.get(j.id)(j); pend.delete(j.id); }
+    if (j.method === 'Runtime.exceptionThrown')
+      errors.push(String(((j.params.exceptionDetails.exception || {}).description) || j.params.exceptionDetails.text).split('\n')[0]);
+  };
+  const call = (m, p = {}) => new Promise(r => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method: m, params: p })); });
+  const ev = async (expr, gesture) => {
+    const r = await call('Runtime.evaluate', { expression: expr, returnByValue: true, userGesture: !!gesture });
+    return r.result && r.result.result ? r.result.result.value : 'NOVAL';
+  };
+  const shot = async (name) => {
+    const s = await call('Page.captureScreenshot', { format: 'png' });
+    const p = SCRATCH + '/freelook-' + name + '.png';
+    fs.writeFileSync(p, Buffer.from(s.result.data, 'base64'));
+    console.log('shot:', p);
+  };
+  // synthetic mousemove under pointer lock (movementX/Y shadowed per-instance)
+  const move = (dx, dy) => ev(`(function(){
+    var e = new MouseEvent('mousemove', {bubbles: true});
+    Object.defineProperty(e, 'movementX', {value: ${dx}});
+    Object.defineProperty(e, 'movementY', {value: ${dy}});
+    window.dispatchEvent(e);
+    return viewpitch;
+  })()`);
+  const state = () => ev(`JSON.stringify({vp: viewpitch, dy: centery - centeryBase, rows: pitchRowsApplied,
+    rs: RENDER_SCALE, vh: viewheight, ch: canvas.clientHeight, sens: mouseSensitivity,
+    locked: document.pointerLockElement === canvas,
+    hud: (document.getElementById('hud')||{}).textContent || ''})`).then(JSON.parse);
+  const angle = () => ev(`G.player && G.player.mo ? G.player.mo.angle : -1`);
+
+  await call('Runtime.enable');
+  await call('Network.setCacheDisabled', { cacheDisabled: true });
+  await call('Page.navigate', { url: 'http://127.0.0.1:8791/index.html?wad=wads/doom1.wad&map=E1M1&t=' + Date.now() });
+  for (let i = 0; i < 60; i++) { await sleep(500); if (await ev(`(typeof player!=='undefined'&&player&&player.mo&&!window.isWiping())?'r':'w'`) === 'r') break; }
+
+  await ev(`canvas.requestPointerLock()`, true); await sleep(300);
+  let st = await state();
+  ok('pointer lock held', st.locked === true, st);
+
+  // baseline: pitch 0, horizon centered
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(250);
+  st = await state();
+  ok('baseline: viewpitch 0, centery == base', st.vp === 0 && st.dy === 0, st);
+  await shot('level');
+
+  // documented gain: full traverse = canvas.clientHeight * SWEEP_FRAC (0.5) px
+  const gain = (st.vh / st.rs) / (st.ch * 0.5) * ((st.sens + 5) / 10);
+  const lim = Math.floor(st.vh / st.rs / 2);
+  // mouse UP 60px -> look up -> pitch +60*gain
+  await move(0, -60); await sleep(250);
+  const expUp = Math.min(lim, 60 * gain);
+  st = await state();
+  ok(`movementY -60 -> viewpitch ${expUp.toFixed(2)} (gain ${gain.toFixed(3)} rows/px)`,
+    Math.abs(st.vp - expUp) < 0.01, { vp: st.vp, expUp });
+  ok('centery folded by round(pitch*RENDER_SCALE)', st.dy === Math.round(st.vp * st.rs), st);
+
+  // hard up -> clamp at +lim; hard down -> clamp at -lim
+  await move(0, -5000); await sleep(200);
+  st = await state();
+  ok(`movementY -5000 clamps at +${lim}`, st.vp === lim && st.dy === Math.round(lim * st.rs), st);
+  await shot('up');
+  await move(0, 20000); await sleep(200);
+  st = await state();
+  ok(`movementY +20000 clamps at -${lim}`, st.vp === -lim && st.dy === -Math.round(lim * st.rs), st);
+  await shot('down');
+
+  // mid pitch for the visual record
+  await ev(`R_SetViewPitch(30); 'ok'`); await sleep(250);
+  await shot('mid');
+  await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);
+
+  // X-axis regression: the restructured handler must still feed mouse turn
+  const a0 = await angle();
+  for (let i = 0; i < 5; i++) { await move(120, 0); await sleep(60); }
+  await sleep(400);
+  const a1 = await angle();
+  ok('movementX still turns the player (angle changed)', a0 !== a1, { a0, a1 });
+
+  // no negative pitch leaking into the sim: ticcmds/demos never see viewpitch
+  st = await state();
+  ok('#hud error strip clean', st.hud.trim() === '', st.hud);
+  ok('zero page exceptions', errors.length === 0, errors.slice(0, 3));
+
+  console.log(fails ? `\n${fails} FAILURE(S)` : '\nALL LIVE CHECKS PASSED');
+  process.exit(fails || errors.length ? 1 : 0);
+})().catch(e => { console.error('FATAL', e); process.exit(1); });
