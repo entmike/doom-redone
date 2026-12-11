@@ -2830,6 +2830,17 @@ function R_DrawPSprite(psp) {
     vis.mobjflags = 0;
     vis.texturemid = ((BASEYCENTER << FRACBITS) + FRACUNIT / 2 -
         (psp.sy - spritetopoffset[lump])) | 0;
+    // DEVIATION free-look (ZDoom-style pin): R_DrawVisSprite anchors the top
+    // row at centeryfrac, which R_UpdatePitch shifts with the view — a
+    // welded gun would slide up/off-screen at full look-down/up. Adding the
+    // pitch offset BACK (rows*FRACUNIT/RENDER_SCALE == the centeryfrac delta
+    // expressed in yscale units, yscale == pspritescale<<detailshift ==
+    // FU*RENDER_SCALE) cancels it exactly, so the weapon stays pinned to the
+    // bottom of the screen while the world tilts. World sprites keep
+    // translating with the view (R_ProjectSprite untouched); only psprites
+    // pin. At pitch 0 the correction is +0 — byte-identical to vanilla.
+    vis.texturemid = (vis.texturemid +
+        ((pitchRowsApplied * FRACUNIT / RENDER_SCALE) | 0)) | 0;
     vis.x1 = x1 < 0 ? 0 : x1;
     vis.x2 = x2 >= viewwidth ? viewwidth - 1 : x2;
     vis.scale = (pspritescale << detailshift) | 0;

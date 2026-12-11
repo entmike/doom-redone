@@ -7,10 +7,15 @@
 //  2) anchors: R_SetupFrame folds viewpitch into centery/centeryfrac and the
 //     yslope horizon by exactly round(pitch * RENDER_SCALE) physical rows;
 //     the yslope table TRANSLATES by that many rows.
-//  3) whole-frame translation: walls, floor/ceiling planes, sky, sprites and
-//     the weapon all anchor to those same three values, so a pitched frame
+//  3) whole-frame translation: walls, floor/ceiling planes, sky and world
+//     sprites all anchor to those same three values, so a pitched frame
 //     must equal the pitch-0 frame shifted down by exactly that many rows,
 //     pixel-exact over the overlap (rows with no counterpart are skipped).
+//     Checked WORLD-ONLY (psprites stripped) because the weapon is pinned,
+//     not translated — see 3b.
+//  3b) weapon pin (ZDoom-style): R_DrawPSprite adds the pitch offset back
+//     into texturemid, so the gun's drawn pixel SET and PIXEL VALUES must be
+//     identical at pitch 0 and at +/-40/clamped — at scale 1 and 2.
 //  4) clamps/safety: |rows| <= viewheight/2 physical, R_SetViewPitch clamps
 //     the accumulator, NaN-safe, geometry changes re-fold without drift.
 //  5) purity: game.js / p_saveg.js never mention viewpitch (ticcmd, demo
@@ -86,14 +91,16 @@ if (oldSrc) {
 // ---- 2/3. anchors + whole-frame translation
 function translateCheck(ctx, pitch, s) {
   return JSON.parse(run(ctx, `(function(){
+    var pl = G.players[0], savePs = pl.psprites;
+    pl.psprites = [];   // WORLD-ONLY: the weapon is pinned, tested separately
     R_SetViewPitch(0);
     if (typeof setRenderScale === 'function') setRenderScale(${s});
     R_SetViewSize(11, 0); R_ExecuteSetViewSize();
-    R_RenderPlayerView(G.players[0]);
+    R_RenderPlayerView(pl);
     var f0 = Uint32Array.from(viewbuffer.subarray(0, RW * RH));
     var rw0 = RW, rh0 = RH;
     R_SetViewPitch(${pitch});
-    R_RenderPlayerView(G.players[0]);
+    R_RenderPlayerView(pl);
     var rows = pitchRowsApplied;
     var bad = 0, first = null;
     // pitched[Y] == flat[Y - rows] for every row with a counterpart:
@@ -108,8 +115,10 @@ function translateCheck(ctx, pitch, s) {
         }
       }
     }
+    var hash = (function(){var h=0;for(var i=0;i<viewbuffer.length;i++)h=(Math.imul(h,31)+(viewbuffer[i]>>>0))|0;return h;})();
+    pl.psprites = savePs;
     return JSON.stringify({rows: rows, bad: bad, first: first,
-      overlap: (yEnd - yStart) * rw0, hash: (function(){var h=0;for(var i=0;i<viewbuffer.length;i++)h=(Math.imul(h,31)+(viewbuffer[i]>>>0))|0;return h;})()});
+      overlap: (yEnd - yStart) * rw0, hash: hash});
   })()`));
 }
 for (const [pitch, s] of [[40, 1], [-40, 1], [17, 1], [1000, 1], [40, 2]]) {
@@ -120,12 +129,96 @@ for (const [pitch, s] of [[40, 1], [-40, 1], [17, 1], [1000, 1], [40, 2]]) {
 // pitched frames must actually differ from flat (sanity: pitch does something)
 {
   const h0 = JSON.parse(run(ctxNew, `(function(){
+    var pl = G.players[0], savePs = pl.psprites; pl.psprites = [];
     R_SetViewPitch(0); setRenderScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-    R_RenderPlayerView(G.players[0]);
-    var b=viewbuffer.subarray(0,RW*RH),h=0;for(var i=0;i<b.length;i++)h=(Math.imul(h,31)+(b[i]>>>0))|0;return JSON.stringify({h:h});
+    R_RenderPlayerView(pl);
+    var b=viewbuffer.subarray(0,RW*RH),h=0;for(var i=0;i<b.length;i++)h=(Math.imul(h,31)+(b[i]>>>0))|0;
+    pl.psprites = savePs;
+    return JSON.stringify({h:h});
   })()`));
   const t40 = translateCheck(ctxNew, 40, 1);
   check('pitch=40 frame differs from pitch=0 frame', t40.hash !== h0.h, { t40: t40.hash, h0: h0.h });
+}
+
+// ---- 3b. WEAPON PIN (ZDoom-style): the gun must NOT translate with the
+// world. Method: diff-mask A(x_pitch, gun) - A(x_pitch, no-gun) extracts the
+// gun's drawn pixels at that pitch. Mask MEMBERSHIP is coincidence-sensitive
+// (a gun texel that happens to equal the world pixel behind it is invisible
+// to the diff, and the world behind shifts with pitch) — so pinning is
+// asserted on the two coincidence-free invariants instead:
+//   - identical silhouette BBOX across pitches (a welded gun's bbox would
+//     move by +/-rows — that shift is the teeth of this check), and
+//   - ZERO texel differences over the UNION of both confirmed gun pixel
+//     sets (every gun-confirmed pixel keeps its exact color at any pitch).
+// Membership flips are reported as a skirt (must stay < 5% — pure noise).
+{
+  const gun = JSON.parse(run(ctxNew, `(function(){
+    var pl = G.players[0];
+    setRenderScale(1);
+    for (var i = 0; i < 40; i++) G_Ticker();       // raise the pistol, settle
+    var save = pl.psprites, n = 0;
+    if (save) for (var k = 0; k < save.length; k++) if (save[k] && save[k].state) n++;
+    if (!n) { return JSON.stringify({err: 'no raised psprite after 40 tics'}); }
+    function render(pitch, withGun, s) {
+      setRenderScale(s);
+      pl.psprites = withGun ? save : [];
+      R_SetViewPitch(pitch);
+      R_SetViewSize(11, 0); R_ExecuteSetViewSize();
+      R_RenderPlayerView(pl);
+      return Uint32Array.from(viewbuffer.subarray(0, RW * RH));
+    }
+    function maskOf(w, n2) {
+      var m = new Uint8Array(w.length);
+      for (var i = 0; i < w.length; i++) m[i] = w[i] !== n2[i] ? 1 : 0;
+      return m;
+    }
+    function bbox(m, w) {
+      var x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, n = 0;
+      for (var i = 0; i < m.length; i++) if (m[i]) {
+        n++; var y = (i / w) | 0, x = i % w;
+        if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y;
+      }
+      return {n: n, x0: x0, y0: y0, x1: x1, y1: y1};
+    }
+    var out = {};
+    for (const s of [1, 2]) {
+      var A = render(0, true, s), An = render(0, false, s);
+      var mA = maskOf(A, An);
+      var rec = {base: bbox(mA, 320 * s), cases: []};
+      for (const p of [40, -40, 1000]) {
+        var B = render(p, true, s), Bn = render(p, false, s);
+        var mB = maskOf(B, Bn);
+        var texelBad = 0, memFlip = 0;
+        for (var i = 0; i < A.length; i++) {
+          if ((mA[i] || mB[i]) && A[i] !== B[i]) texelBad++;
+          if (mA[i] !== mB[i]) memFlip++;
+        }
+        rec.cases.push({p: p, bbox: bbox(mB, 320 * s), texelBad: texelBad, memFlip: memFlip});
+      }
+      out['s' + s] = rec;
+    }
+    pl.psprites = save;
+    R_SetViewPitch(0);
+    return JSON.stringify(out);
+  })()`));
+  if (gun.err) {
+    check('fixture: pistol psprite raised after 40 tics', false, gun);
+  } else {
+    for (const s of [1, 2]) {
+      const rec = gun['s' + s];
+      check(`scale ${s}: fixture draws the gun (${rec.base.n} px)`, rec.base.n > 100, rec.base);
+      for (const c of rec.cases) {
+        const box = b => [b.x0, b.y0, b.x1, b.y1].join(',');
+        const sameBox = box(c.bbox) === box(rec.base);
+        check(`scale ${s} pitch ${c.p}: gun silhouette bbox IDENTICAL (${box(rec.base)}; weld would shift y by rows)`,
+          sameBox, { base: rec.base, got: c.bbox });
+        check(`scale ${s} pitch ${c.p}: gun texels unchanged (union mask, ${c.texelBad} bad)`,
+          c.texelBad === 0, c);
+        check(`scale ${s} pitch ${c.p}: membership flips are coincidence skirt only (${c.memFlip})`,
+          c.memFlip <= 0.05 * rec.base.n, c);
+      }
+    }
+  }
 }
 
 // ---- 4. anchors, clamps, NaN, scale-independence (no render needed)
