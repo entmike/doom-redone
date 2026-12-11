@@ -457,9 +457,18 @@ check('main.js: keyboard pitch wiring (PageUp/Down held, dt-scaled, blur-safe, s
   /FREELOOK_KEY_PITCH_RATE \* dt/.test(mainSrc) &&
   /'PageUp','PageDown'\]\.includes/.test(mainSrc) &&
   /function releaseAllKeys\(\) \{[\s\S]{0,220}keyPitchAt = 0;/.test(mainSrc));
+// Mousewalk: freelook branch MUST come first in the handler (that ordering
+// IS the override), consumption double-gated and balance-zeroed every tic.
+check('main.js: mousewalk wiring (freelook-first handler, gated consume, checkbox)',
+  /let tradMouseY = false;/.test(mainSrc) &&
+  /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)[\s\S]{0,220}\} else if \(tradMouseY\) \{[\s\S]{0,160}mousey \+= e\.movementY;/.test(mainSrc) &&
+  /if \(tradMouseY && !freelookEnabled\) fwd -= my \* 2;\s*\n\s*mousey = 0;/.test(mainSrc) &&
+  /ch-tradmousey/.test(mainSrc));
 const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 check('index.html ships the FREELOOK checkbox (checked by default)',
   /id="ch-freelook" checked/.test(htmlSrc));
+check('index.html ships the MOUSEWALK checkbox (unchecked by default)',
+  /id="ch-tradmousey">MOUSEWALK<\/label>/.test(htmlSrc) && !/id="ch-tradmousey" checked/.test(htmlSrc));
 check('engine sky pass uses the clamped column (R_DrawColumnSky)',
   /R_DrawColumnSky\(\);   \/\/ DEVIATION free-look: clamped sky rows/.test(newSrc));
 check('engine: sway ease hooked into R_SetupFrame (every rendered frame)',

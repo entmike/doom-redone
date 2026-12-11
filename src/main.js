@@ -401,6 +401,11 @@ const keyQueue = [];
 let mousex = 0;
 let mouseSensitivity = 5;        // defaults.h default
 let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
+// DEVIATION (mousewalk): mouse-y movement balance, consumed per tic exactly
+// like mousex. Accumulated ONLY when freelook pitch is not consuming
+// movementY (the handler's freelook branch runs first — freelook overrides).
+let mousey = 0;
+let tradMouseY = false;          // CHEATS mousewalk toggle: off by default (vanilla)
 // DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
 // no pitch input at all; while pointer-locked, movementY drives engine
 // viewpitch (logical rows; + = look up) through R_SetViewPitch, which clamps
@@ -426,6 +431,10 @@ window.addEventListener('mousemove', e => {
       / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
       * (mouseSensitivity + 5) / 10;
     R_SetViewPitch(viewpitch - e.movementY * gain);
+  } else if (tradMouseY) {
+    // DEVIATION (mousewalk): freelook OFF + toggle ON => movementY walks.
+    // Never accumulated while freelook is on — that is the override.
+    mousey += e.movementY;
   }
 });
 canvas.addEventListener('click', () => {
@@ -631,6 +640,19 @@ function buildTiccmd() {
     }
     mousex = 0;
   }
+  // DEVIATION (mousewalk): mouse y -> forward/backward impulse on the
+  // traditional movement axis. Gospel sensitivity pipeline as mousex
+  // (I_ <<2-style scale, g_game.c:579 trunc) with a gentler <<1 tap so small
+  // nudges crawl instead of saturating the ±MAXPLMOVE clamp, then x2 like
+  // the strafe axis. Mouse UP (movementY<0) = FORWARD. Double-gated
+  // (tradMouseY && !freelookEnabled) — the handler already refuses to
+  // accumulate under freelook; the balance is dropped either way so a flag
+  // flip mid-flick can't stale-jump.
+  if (mousey) {
+    const my = Math.trunc((mousey << 1) * (mouseSensitivity + 5) / 10);
+    if (tradMouseY && !freelookEnabled) fwd -= my * 2;
+    mousey = 0;
+  }
   // vanilla clamps BOTH axes to ±MAXPLMOVE before storing (g_game.c:416-421)
   cmd.forwardmove = Math.max(-MAXPLMOVE, Math.min(MAXPLMOVE, fwd));
   cmd.sidemove = Math.max(-MAXPLMOVE, Math.min(MAXPLMOVE, side));
@@ -752,6 +774,16 @@ function fallbackCopy(text, done) {
   flBox.onchange = () => {
     freelookEnabled = flBox.checked;
     if (!freelookEnabled && typeof R_SetViewPitch === 'function') R_SetViewPitch(0);
+  };
+  // DEVIATION (mousewalk): second toggle — with FREELOOK off, mouse up/down
+  // performs the traditional forward/backward movement. FREELOOK pitch
+  // OVERRIDES this when enabled (handler never accumulates mousey then).
+  // Disabling drops any pending balance (no stale jump on re-enable).
+  const tmBox = $('ch-tradmousey');
+  tmBox.checked = tradMouseY;
+  tmBox.onchange = () => {
+    tradMouseY = tmBox.checked;
+    if (!tradMouseY) mousey = 0;
   };
   // idfa / idkfa (st_stuff.c:563-600): armor 200/2, all weapons+ammo (+keys)
   function arsenal(withKeys) {

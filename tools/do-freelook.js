@@ -59,8 +59,25 @@ function ok(name, cond, extra) {
 
   await call('Runtime.enable');
   await call('Network.setCacheDisabled', { cacheDisabled: true });
-  await call('Page.navigate', { url: 'http://127.0.0.1:8791/index.html?wad=wads/doom1.wad&map=E1M1&t=' + Date.now() });
+  await call('Page.navigate', { url: 'http://127.0.0.1:8791/index.html?wad=wads/doom1.wad&map=E1M1&res=1&t=' + Date.now() });
   for (let i = 0; i < 60; i++) { await sleep(500); if (await ev(`(typeof player!=='undefined'&&player&&player.mo&&!window.isWiping())?'r':'w'`) === 'r') break; }
+
+  // HERMETIC GEOMETRY: the probe profile persists renderScale (do-amapwheel
+  // era saved 2) and menu defaults (test-shrink-live saved a shrunken
+  // screenblocks) — this boot got 2x/windowed@7 and the sway rows check
+  // caught it. ?res=1 beats storage for THIS boot; clear both keys so
+  // future boots start clean, then force the known-good 1x/blocks-10 live.
+  await ev(`(function(){
+    try {
+      localStorage.removeItem('doom-redone:renderScale');
+      localStorage.removeItem('\\u2693DOOM\\u2693');
+    } catch (e) {}
+    if (window.applyResolution) applyResolution(1);
+    R_SetViewSize(10, 0); R_ExecuteSetViewSize();
+    R_SetViewPitch(0); pitchSway = 0;
+    return 'ok';
+  })()`);
+  await sleep(250);
 
   await ev(`canvas.requestPointerLock()`, true); await sleep(300);
   let st = await state();
@@ -75,6 +92,7 @@ function ok(name, cond, extra) {
   // documented gain: full traverse = canvas.clientHeight * SWEEP_FRAC (0.5) px
   const gain = (st.vh / st.rs) / (st.ch * 0.5) * ((st.sens + 5) / 10);
   const lim = Math.floor(st.vh / st.rs / 2);
+  const limPhys = lim * st.rs;   // sway compares PHYSICAL rows: lim*RENDER_SCALE
   // mouse UP 60px -> look up -> pitch +60*gain
   await move(0, -60); await sleep(250);
   const expUp = Math.min(lim, 60 * gain);
@@ -133,13 +151,13 @@ function ok(name, cond, extra) {
   for (let i = 0; i < 25; i++) {
     await sleep(40);
     mid = JSON.parse(await ev(`JSON.stringify({sway: pitchSway, rows: pitchRowsApplied})`));
-    if (mid.rows === lim) break;
+    if (mid.rows === limPhys) break;
   }
-  ok('sway: rows folded to +lim after flick', mid.rows === lim, mid);
+  ok(`sway: rows folded to +lim (${limPhys} physical) after flick`, mid.rows === limPhys, mid);
   ok('sway lags mid-flick (gun trails the pinned position)', mid.sway < mid.rows, mid);
   await sleep(1000);                             // ease complete (~21 frames worst case)
   const end = JSON.parse(await ev(`JSON.stringify({sway: pitchSway, rows: pitchRowsApplied})`));
-  ok('sway settles EXACTLY to applied rows', end.sway === end.rows && end.rows === lim, end);
+  ok('sway settles EXACTLY to applied rows', end.sway === end.rows && end.rows === limPhys, end);
   await ev(`R_SetViewPitch(0); 'ok'`); await sleep(300);
 
   // KEYBOARD pitch: PageUp/PageDown held impulses via trusted CDP key events
@@ -161,6 +179,72 @@ function ok(name, cond, extra) {
   ok('freelook OFF: PageDown ignored (pitch stays 0)', vpOff === 0, { vpOff });
   await ev(`var b=document.getElementById('ch-freelook'); b.checked=true;
     b.dispatchEvent(new Event('change')); R_SetViewPitch(0); 'ok'`);
+  await sleep(150);
+
+  // MOUSEWALK toggle: with freelook OFF, mouse y walks; freelook ON overrides.
+  // Held via a page-side interval feeding movementY; cmd.forwardmove polled
+  // per tic (the pulse lives one tic, so sustained feeding is the reliable
+  // observable — position deltas can hide behind walls).
+  await ev(`window.__holdY = function(dy){
+    if (window.__holdT) clearInterval(window.__holdT);
+    window.__holdT = setInterval(function(){
+      var e = new MouseEvent('mousemove', {bubbles: true});
+      Object.defineProperty(e, 'movementX', {value: 0});
+      Object.defineProperty(e, 'movementY', {value: dy});
+      window.dispatchEvent(e);
+    }, 15);
+  }; 'ok'`);
+  const unhold = () => ev(`clearInterval(window.__holdT); window.__holdT = 0; 'ok'`);
+
+  // 1) BOTH on: freelook OVERRIDES — pitch climbs, forwardmove stays 0
+  await ev(`R_SetViewPitch(0); var b=document.getElementById('ch-tradmousey');
+    b.checked=true; b.dispatchEvent(new Event('change')); 'ok'`);
+  await sleep(120);
+  await ev(`__holdY(-30); 'ok'`);
+  let maxF1 = 0, vpHold = 0;
+  for (let i = 0; i < 10; i++) {
+    const s = JSON.parse(await ev(`JSON.stringify({f: cmd.forwardmove, vp: viewpitch})`));
+    if (Math.abs(s.f) > maxF1) maxF1 = Math.abs(s.f);
+    vpHold = s.vp;
+    await sleep(25);
+  }
+  await unhold();
+  ok('override: freelook ON + mousewalk ON -> pitch climbs, forwardmove stays 0',
+    vpHold > 5 && maxF1 === 0, { vpHold, maxF1 });
+
+  // 2) freelook OFF + mousewalk ON: mouse-up => FORWARD impulse on the ticcmd
+  await ev(`R_SetViewPitch(0); var b=document.getElementById('ch-freelook');
+    b.checked=false; b.dispatchEvent(new Event('change')); 'ok'`);
+  await sleep(150);
+  await ev(`__holdY(-30); 'ok'`);
+  let maxF2 = 0;
+  for (let i = 0; i < 12; i++) {
+    const f = await ev(`cmd.forwardmove`);
+    if (f > maxF2) maxF2 = f;
+    await sleep(25);
+  }
+  await unhold();
+  ok(`freelook OFF + mousewalk ON: mouse-up walks FORWARD (max forwardmove ${maxF2})`,
+    maxF2 > 20, { maxF2 });
+
+  // 3) BOTH off: mouse y inert (pure vanilla)
+  await ev(`var b=document.getElementById('ch-tradmousey');
+    b.checked=false; b.dispatchEvent(new Event('change')); R_SetViewPitch(0); 'ok'`);
+  await sleep(120);
+  await ev(`__holdY(-40); 'ok'`);
+  let maxF3 = 0, vp3 = 0;
+  for (let i = 0; i < 10; i++) {
+    const s = JSON.parse(await ev(`JSON.stringify({f: cmd.forwardmove, vp: viewpitch})`));
+    if (Math.abs(s.f) > maxF3) maxF3 = Math.abs(s.f);
+    vp3 = s.vp;
+    await sleep(25);
+  }
+  await unhold();
+  ok('both OFF: mouse y inert (no walk impulse, no pitch)', maxF3 === 0 && vp3 === 0, { maxF3, vp3 });
+
+  // restore probe defaults (freelook on) for the tail checks
+  await ev(`var b=document.getElementById('ch-freelook');
+    b.checked=true; b.dispatchEvent(new Event('change')); 'ok'`);
   await sleep(150);
 
   // no negative pitch leaking into the sim: ticcmds/demos never see viewpitch
