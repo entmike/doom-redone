@@ -68,6 +68,13 @@
                background: none; border: 1px solid #400; border-radius: 3px;
                color: #a66; font-size: 11px; line-height: 1; padding: 2px 4px;
                font-family: inherit; }
+  /* tick-level pause button (2026-12-13): freezes the whole tic pipeline */
+  #pausetog { position: absolute; top: 2px; right: 28px; cursor: pointer;
+               background: none; border: 1px solid #400; border-radius: 3px;
+               color: #a66; font-size: 11px; line-height: 1; padding: 2px 4px;
+               font-family: inherit; }
+  #pausetog:hover { color: #faa; border-color: #a33; }
+  #pausetog.on { color: #ffd24a; border-color: #a83; background: #241505; }
   #copystrip:hover { color: #f88; border-color: #800; }
   #copystrip.copied { color: #8f8; border-color: #060; }
   @media (max-width: 700px) {
@@ -126,7 +133,7 @@
   </div>
   <div class="cap">AUTOMAP <span id="mapname"></span></div>
     <canvas id="automap"></canvas>
-    <div id="debugstrip"><span id="debugtext"></span><button id="copystrip" title="copy debug info">&#10697;</button></div>
+    <div id="debugstrip"><span id="debugtext"></span><button id="pausetog" title="pause game — freezes the tic pipeline (leveltime/gametic/demo stream held)">&#x23f8;</button><button id="copystrip" title="copy debug info">&#10697;</button></div>
   </div>
 </div>
 <!-- order matters: engine (renderer/map), then game (logic), then automap

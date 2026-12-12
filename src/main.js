@@ -366,12 +366,10 @@ const keyQueue = [];
     }
     // pause: vanilla raises BT_SPECIAL|BTS_PAUSE via ticcmd (g_game.c
     // G_BuildTiccmd); browser port has no Pause key reliability, so we toggle
-    // directly here — same effect as the G_Ticker BTS_PAUSE branch.
+    // directly here. Same seam as the debugstrip pause button (setPaused):
+    // tick-level freeze — no G_Ticker / gametic / leveltime / demo consumption.
     if (e.code === 'Pause' || (e.shiftKey && e.code === 'Pause')) {
-      if (gamestate === 'level') {
-        G.paused = !G.paused;
-        if (window.Snd) { G.paused ? Snd.S_PauseSound() : Snd.S_ResumeSound(); }
-      }
+      if (gamestate === 'level') togglePause();
     }
   });
   // keyup events (d_main.c D_ProcessEvents carries both directions; am_map.c
@@ -708,6 +706,7 @@ function updateDebugStrip() {
   const p = G.player;
   if (!p || !p.mo || !debugEl) return;
   debugEl.textContent =
+    (G.paused ? '\u23f8 PAUSED — ticks frozen (demo stream held)\n' : '') +
     `X:${(p.mo.x>>16)} Y:${(p.mo.y>>16)} Z:${(p.mo.z>>16)}  ` +
     `PITCH:${viewpitch >= 0 ? '+' : ''}${viewpitch.toFixed(0)}\n` +
     `ANG:${((p.mo.angle>>>0)*360/4294967296).toFixed(1)}\u00b0  ` +
@@ -715,6 +714,37 @@ function updateDebugStrip() {
     `KILLS:${p.killcount}/${totalkills||'?'}  ITEMS:${p.itemcount}/${G.totalitems||'?'}  ` +
     `SEC:${p.secretcount}/${G.totalsecret||0}`;
 }
+
+// ---- tick-level pause (debugstrip button + Pause key share this seam) ----
+// DEVIATION from C: C's `paused` (BT_SPECIAL|BTS_PAUSE / menu pause) still
+// runs G_Ticker and counts gametic (d_main.c). This pause instead freezes the
+// ENTIRE tic pipeline in frame() (clock resync — zero backlog), so pausing
+// mid-demo-replay leaves NO trace on the stream: an interrupted run stays
+// bit-comparable to an uninterrupted one (gametic/leveltime/demo_p all held).
+// Render + debug strip keep running. Keys pressed while paused buffer in
+// keyQueue and apply on resume (the Pause key itself is handled directly in
+// the window keydown listener, so toggling works while frozen).
+const pauseBtn = document.getElementById('pausetog');
+function setPaused(on) {
+  if (on && gamestate !== 'level') return;         // same gate as the Pause key
+  if (G.paused === on) return;
+  G.paused = on;
+  if (window.Snd) { on ? Snd.S_PauseSound() : Snd.S_ResumeSound(); }
+  if (pauseBtn) {
+    pauseBtn.classList.toggle('on', on);
+    pauseBtn.textContent = on ? '\u25b6' : '\u23f8';
+    pauseBtn.title = on ? 'resume game (ticks frozen)'
+      : 'pause game — freezes the tic pipeline (leveltime/gametic/demo stream held)';
+  }
+  debugTick = 0;                                   // force an immediate strip refresh
+  updateDebugStrip();
+}
+function togglePause() { setPaused(!G.paused); }
+if (pauseBtn) pauseBtn.addEventListener('click', e => {
+  e.preventDefault(); e.stopPropagation();
+  togglePause();
+});
+window.__togglePause = togglePause;                // CDP/probe hook
 
 // copy icon: clipboard gets the current readout (plus map name for context)
 document.getElementById('copystrip').addEventListener('click', e => {
@@ -1506,6 +1536,12 @@ function frame(now) {
       requestAnimationFrame(frame);
       return;
     }
+    // tick-level pause (deviation — C's paused still runs G_Ticker/gametic,
+    // d_main.c): resync the clock so the tic loop below runs ZERO iterations —
+    // G_Ticker, gametic, leveltime, queued key events and demo consumption are
+    // all held; rendering below continues untouched. No backlog banks across
+    // the pause (same pattern as the wipe resync above).
+    if (G.paused) oldtics = Math.floor(now / TICTIME);
     let newtics = Math.floor(now / TICTIME);
     // No catch-up clamp: vanilla TryRunTics (d_net.c:668-676) runs ALL
     // elapsed tics (counts = availabletics, min 1) — never drops sim time,
