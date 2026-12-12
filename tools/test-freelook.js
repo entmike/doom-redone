@@ -461,9 +461,21 @@ check('main.js: keyboard pitch wiring (PageUp/Down held, dt-scaled, blur-safe, s
 // IS the override), consumption double-gated and balance-zeroed every tic.
 check('main.js: mousewalk wiring (freelook-first handler, gated consume, checkbox)',
   /let tradMouseY = false;/.test(mainSrc) &&
-  /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)[\s\S]{0,220}\} else if \(tradMouseY\) \{[\s\S]{0,160}mousey \+= e\.movementY;/.test(mainSrc) &&
-  /if \(tradMouseY && !freelookEnabled\) fwd -= my \* 2;\s*\n\s*mousey = 0;/.test(mainSrc) &&
+  /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)[\s\S]{0,300}\} else if \(tradMouseY\) \{[\s\S]{0,340}mousey = Math\.trunc\(\(\(-e\.movementY\) << 2\) \* \(mouseSensitivity \+ 5\) \/ 10\);/.test(mainSrc) &&
+  /if \(tradMouseY && !freelookEnabled\) fwd \+= mousey;\s*\n\s*mousey = 0;/.test(mainSrc) &&
   /ch-tradmousey/.test(mainSrc));
+// Audit item 1 FIX: mouse aggregation must be the gospel EVENT-TIME model —
+// per-event <<2 + *(sens+5)/10 trunc with ASSIGN (last-event-wins), the
+// i_video.c:254 zero-motion filter, and direct consume (no per-tic rescale).
+check('main.js: mouse model is event-time C pipeline (assign, zero-filter, direct consume)',
+  /mousex = Math\.trunc\(\(e\.movementX << 2\) \* \(mouseSensitivity \+ 5\) \/ 10\);/.test(mainSrc) &&
+  /if \(e\.movementX \|\| e\.movementY\) \{/.test(mainSrc) &&
+  !/mousex \+= e\.movementX;/.test(mainSrc) &&
+  !/mousey \+= e\.movementY;/.test(mainSrc) &&
+  /turn -= mousex \* 8;/.test(mainSrc) &&
+  /side \+= \(mousex \* 2\);/.test(mainSrc) &&
+  !/Math\.trunc\(\(mousex << 2\)/.test(mainSrc) &&   // old per-tic rescale gone
+  !/Math\.trunc\(\(mousey << 1\)/.test(mainSrc));    // old mousewalk <<1 tap gone
 const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 check('index.html ships the FREELOOK checkbox (checked by default)',
   /id="ch-freelook" checked/.test(htmlSrc));

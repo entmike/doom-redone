@@ -123,6 +123,30 @@ function ok(name, cond, extra) {
   const a1 = await angle();
   ok('movementX still turns the player (angle changed)', a0 !== a1, { a0, a1 });
 
+  // AGGREGATION MODEL (audit item 1 fix): event-time scaling + last-event-
+  // wins. Feed movementX=+100 every 15ms (2+ events per 28.6ms tic window):
+  // under C semantics only the LAST event of each window survives, so
+  // cmd.angleturn is exactly -3200 on every tic (trunc(100<<2 * 10/10) =
+  // 400 stored; 400*8); the old per-tic accumulate model produced -6400+
+  // (variable). Tics the 15ms timer missed read 0 — tolerated.
+  await ev(`window.__holdX = function(dx){
+    if (window.__holdT) clearInterval(window.__holdT);
+    window.__holdT = setInterval(function(){
+      var e = new MouseEvent('mousemove', {bubbles: true});
+      Object.defineProperty(e, 'movementX', {value: dx});
+      Object.defineProperty(e, 'movementY', {value: 0});
+      window.dispatchEvent(e);
+    }, 15);
+  }; 'ok'`);
+  await ev(`__holdX(100); 'ok'`);
+  const tsamples = [];
+  for (let i = 0; i < 12; i++) { tsamples.push(await ev(`cmd.angleturn`)); await sleep(25); }
+  await ev(`clearInterval(window.__holdT); window.__holdT = 0; mousex = 0; 'ok'`);
+  const nz = tsamples.filter(t => t !== 0);
+  ok(`aggregation: last-event-wins -> angleturn stuck at one event's worth (${nz.length}/12 non-zero, distinct: ${[...new Set(nz)].join(',')})`,
+    nz.length >= 5 && nz.every(t => t <= -3000 && t >= -3400), { tsamples });
+  await sleep(150);
+
   // debug strip readout shows the live pitch
   await ev(`R_SetViewPitch(30); 'ok'`); await sleep(500);
   const strip = await ev(`document.getElementById('debugtext').textContent`);
