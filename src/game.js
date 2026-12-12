@@ -2329,6 +2329,7 @@
     }
   }
   G.P_XYMovement = P_XYMovement;
+G.P_ZMovement = P_ZMovement;                           // exported for tests (accel gate)
   // P_ZMovement (p_mobj.c)
   function P_ZMovement(mobj) {
     if (mobj.player && mobj.z < mobj.floorz) {
