@@ -97,6 +97,22 @@ function combatRun(run, setupNote) {
     // Deterministic tracer guarantee: fire A_SkelMissile at fixed tics while
     // the skeleton lives (organic AI attacks only ADD rolls, identically in
     // both runs — the injection pins the phase-sensitive traffic).
+    if (t === 600) {
+      // imp contact scenario (Mike's ~tic-810 divergence report): spawn a
+      // MT_TROOP imp next to the player; organic chase -> contact ->
+      // A_TroopAttack punch/fireball cycles for the remaining ~300 tics.
+      run(`(function () {
+        var mo = G.players[0].mo;
+        var offs = [[48,0],[-48,0],[0,48],[0,-48],[48,48],[-48,-48]];
+        for (var i = 0; i < offs.length; i++) {
+          var x = mo.x + offs[i][0] * 65536, y = mo.y + offs[i][1] * 65536;
+          var imp = P_SpawnMobj(x, y, -2147483648, 11);
+          if (imp && G.P_CheckPosition(imp, x, y)) { imp.target = mo; return 1; }
+          if (imp) P_RemoveMobj(imp);
+        }
+        return 0;
+      })()`);
+    }
     if (t === 40 || t === 90 || t === 140 || t === 300 || t === 500 || t === 700) {
       const fired = run(`(function () {
         var th = G.liveThinkers();
