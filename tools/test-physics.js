@@ -56,6 +56,40 @@ run('player.mo.flags &= ~MF_SOLID;');
     disp >= 19 * FU && disp <= 21 * FU, { units: disp / FU });
 }
 
+// ---- 1b. audit #5: half-step TRIAL uses C trunc division (/2); remainder keeps floor (>>=1) ----
+// The branch condition is SIGNED (only axes above +MAXMOVE/2 halve themselves),
+// so a large-NEGATIVE odd axis rides the positive axis's branch: C's trial used
+// xmove/2 (trunc), the old port >>1 (floor) — one fixed unit past C per fired
+// branch. MF_NOCLIP barrels: every P_TryMove succeeds unconditionally, so the
+// final position is pure arithmetic — no map geometry in the assertion.
+// C walk-through (p_mobj.c:150-158), case A momx=-(15FU+1)=-983041, momy=+(15FU+1):
+//   iter1 (ymove > MAXMOVE/2=983040 fires): trial x+trunc(-983041/2) = x-491520,
+//     y+491520; remainders xmove>>=1 -> -491521 (floor), ymove>>=1 -> 491520
+//   iter2 (neither > 983040) → else-arm from the NEW pos:
+//     dx = -491520 + -491521 = -983041  (odd: trunc+floor == the original),
+//     dy = 491520 + 491520 = 983040     (old port: dx -983042 = floor+floor = the bug)
+//   case B mirrors the axes: dx = 983040, dy = -983041.
+{
+  const r = run(`(function () {
+    function probe(mx, my) {
+      var mo = P_SpawnMobj(${ps.x}, ${ps.y}, -2147483648, 30 /*MT_BARREL*/);
+      mo.flags |= 0x1000;                     // MF_NOCLIP: TryMove always true
+      var x0 = mo.x, y0 = mo.y;
+      mo.momx = mx; mo.momy = my;
+      G.P_XYMovement(mo);
+      var d = { dx: mo.x - x0, dy: mo.y - y0 };
+      P_RemoveMobj(mo);
+      return d;
+    }
+    var ODD = 15 * 65536 + 1;                 // 983041 = MAXMOVE/2 + 1, odd
+    return { a: probe(-ODD, ODD), b: probe(ODD, -ODD) };
+  })()`);
+  check('audit #5: negative odd riding axis lands C-exact (dx -983041, dy +983040)',
+    r.a.dx === -983041 && r.a.dy === 983040, r.a);
+  check('audit #5: mirror case C-exact (dx +983040, dy -983041)',
+    r.b.dx === 983040 && r.b.dy === -983041, r.b);
+}
+
 // ---- 2. PIT_CheckThing same-species incl. KNIGHT<->BRUISER ----------------
 {
   const r = run(`(function () {
@@ -199,6 +233,70 @@ run('player.mo.flags &= ~MF_SOLID;');
   check('main.js: CF_NOCLIP=1, CF_GODMODE=2 (d_player.h)',
     /CF_NOCLIP = 1, CF_GODMODE = 2/.test(m));
   check('hud.js: CF_GODMODE=2', /CF_GODMODE = 2/.test(h));
+}
+
+// ---- 9. audit #6: P_CalcHeight bob angle uses C's INT step (FINEANGLES/20=409) ----
+// Old port: ((FINEANGLES/20)*leveltime) — float 409.6*L, truncated by & —
+// drifted the bob sine phase ±1-2 indices off C's int 409*L (p_user.c:108).
+// Probe: one settle tick grounds the player (P_MovePlayer sets onground BEFORE
+// P_CalcHeight in the same P_PlayerThink), leveltime is then set to a
+// discriminating L (old/new forms give different bob terms), 1FU momentum gives
+// bob = 0x4000, and one measured tick yields viewz. P_Ticker increments
+// leveltime AFTER P_CalcHeight, so L is exactly what the probe consumes.
+{
+  const L = run(`(function () {
+    for (var l = 1; l < 400; l++) {
+      var aNew = ((8192 / 20 | 0) * l) & 8191;          // C int form (fixed port)
+      var aOld = (((8192 / 20) * l) & 8191);            // old float form
+      if (G.finesine[aNew] !== G.finesine[aOld]) return l;
+    }
+    return -1;
+  })()`);
+  check('audit #6 discriminator: int vs float bob angle diverge at some leveltime',
+    L !== -1, { L });
+  const r = run(`(function () {
+    var L = ${L};
+    var pl = G.players[0], mo = pl.mo;
+    // Sections 4/6 splash-damage the player at the spawn (their blast spot
+    // sits at ps) — the bob probe needs a LIVE player; otherwise the settle
+    // tick runs P_DeathThink (viewheight sink) instead of the live path.
+    pl.playerstate = 2;                  // PST_LIVE
+    pl.health = 100;
+    pl.mo.reactiontime = 0;              // keep P_MovePlayer in the path
+    G.G_Ticker({forwardmove:0, sidemove:0, angleturn:0, buttons:0});   // settle (grounded)
+    G.leveltime = L;
+    mo.momx = 65536; mo.momy = 0;              // 1FU → bob = (FM(1FU,1FU))>>2 = 0x4000
+    var z0 = mo.z, vh0 = pl.viewheight;
+    var sec = mo.subsector.sector;
+    G.G_Ticker({forwardmove:0, sidemove:0, angleturn:0, buttons:0});   // measured
+    var aNew = ((8192 / 20 | 0) * L) & 8191;
+    var aOld = (((8192 / 20) * L) & 8191);
+    var bobNew = FixedMul((0x4000 / 2 | 0), G.finesine[aNew]);
+    var bobOld = FixedMul((0x4000 / 2 | 0), G.finesine[aOld]);
+    var expNew = (z0 + vh0 + bobNew) | 0;
+    return {
+      vz: pl.viewz, expNew: expNew,
+      expOld: (z0 + vh0 + bobOld) | 0,
+      distinct: bobNew !== bobOld,
+      belowCeil: expNew < (sec.ceilingheight - 4 * 65536)
+    };
+  })()`);
+  check('audit #6 preconditions: bob terms differ at L, viewz below ceiling clamp',
+    r.distinct === true && r.belowCeil === true, r);
+  check('audit #6: viewz = z0 + viewheight + FM(bob/2, fsin[(409*L)&8191]) — C int angle',
+    r.vz === r.expNew, r);
+}
+
+// ---- 10. audit #5/#6 source pins ---------------------------------------------
+{
+  const g = fs.readFileSync(path.join(root, 'src/game.js'), 'utf8');
+  const xy = g.slice(g.indexOf('function P_XYMovement'), g.indexOf('function P_XYMovement') + 2600);
+  check('P_XYMovement: trial position uses C trunc division (/ 2 | 0); remainder keeps >>= 1',
+    /\(xmove \/ 2 \| 0\)/.test(xy) && /\(ymove \/ 2 \| 0\)/.test(xy) &&
+    /xmove >>= 1; ymove >>= 1;/.test(xy));
+  const ch = g.slice(g.indexOf('function P_CalcHeight'), g.indexOf('function P_CalcHeight') + 2000);
+  check('P_CalcHeight: bob angle pins the C int step ((FINEANGLES / 20) | 0)',
+    /\(\(G\.FINEANGLES \/ 20\) \| 0\) \* G\.leveltime/.test(ch));
 }
 
 console.log(failures ? 'PHYSICS-GATE: ' + failures + ' FAILURES' : 'PHYSICS-GATE all passed');

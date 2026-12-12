@@ -2288,7 +2288,14 @@
         // p_mobj.c:152-154: re-read mo->x/mo->y EVERY iteration — P_TryMove
         // committed the previous half-step; caching pre-loop x/y made the
         // second sub-step travel half the momentum.
-        ptryx = (mo.x + (xmove >> 1)) | 0; ptryy = (mo.y + (ymove >> 1)) | 0;
+        // p_mobj.c:154-155 (audit #5): the TRIAL position uses xmove/2 — C
+        // int division, truncation toward zero — while the remainder keeps
+        // xmove >>= 1 (arithmetic shift, floor). Using >> for BOTH walked a
+        // negative odd axis one fixed unit past C's trial whenever the branch
+        // fired via the OTHER axis (the condition is signed, so a large-
+        // negative axis never halves itself — it rides the positive axis's
+        // branch and its /2-vs->>1 difference lands in that trial position).
+        ptryx = (mo.x + (xmove / 2 | 0)) | 0; ptryy = (mo.y + (ymove / 2 | 0)) | 0;
         xmove >>= 1; ymove >>= 1;
       } else {
         ptryx = (mo.x + xmove) | 0; ptryy = (mo.y + ymove) | 0;
@@ -5893,7 +5900,12 @@
       player.viewz = (player.mo.z + player.viewheight) | 0;   // ⚠ overwrites clamp — verbatim
       return;
     }
-    var angle = ((G.FINEANGLES / 20) * G.leveltime) & G.FINEMASK;
+    // C p_user.c:108: angle = (FINEANGLES/20*leveltime)&FINEMASK — FINEANGLES/20
+    // is C INT division (8192/20 = 409). A float 409.6 truncated by & drifts
+    // the bob sine phase ±1-2 indices off C (audit #6 — view-only, but the bob
+    // pattern was never C-locked). |0 pins the int step; the & then wraps mod
+    // 2^32 exactly like C's int ops for any real leveltime.
+    var angle = (((G.FINEANGLES / 20) | 0) * G.leveltime) & G.FINEMASK;
     var bob = FixedMul((player.bob / 2) | 0, fsin(angle));
     if (player.playerstate === PST_LIVE) {
       player.viewheight += player.deltaviewheight;
