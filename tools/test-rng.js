@@ -153,8 +153,13 @@ check('P_CheckMissileRange: MT_SPIDER halved-dist burns exactly 1 roll',
   check('G_Ticker tail increments G.gametic once per tic (after P_Ticker)',
     /P_Ticker\(\);\s*\n(?:[^\n]*\n)*?[^\S\n]*G\.gametic\+\+;/.test(gsrc));
 
-  // Cadence + non-reset: 10 G_Ticker tics move both counters; the level-load
-  // seam (G_InitNew -> loadLevel zeroes leveltime) must leave gametic running.
+  // Cadence + anchor: 10 G_Ticker tics move both counters; G_InitNew
+  // re-anchors gametic to 0 (and loadLevel zeroes leveltime). DEVIATION
+  // 2026-12-13 (demo-drift sweep): C never resets gametic, but its absolute
+  // phase is session/timing-dependent — not reproducible even by C — while
+  // the port counts no gap tics at all. Anchoring keeps A_Tracer's gate
+  // class (every 4th tic) and makes replay bit-deterministic; proven by
+  // tools/do-demo-repro.js (carry-over vs fresh identity).
   const cad = run(`(function () {
     var g0 = G.gametic, l0 = G.leveltime;
     var empty = {forwardmove:0, sidemove:0, angleturn:0, buttons:0};
@@ -165,8 +170,8 @@ check('P_CheckMissileRange: MT_SPIDER halved-dist burns exactly 1 roll',
   })()`);
   check('gametic cadence: +10 over 10 G_Ticker tics (leveltime parallels while unpaused)',
     cad.g1 - cad.g0 === 10 && cad.l1 - cad.l0 === 10, cad);
-  check('gametic survives a level load (leveltime resets to 0) — audit #2',
-    cad.g2 === cad.g1 && cad.l2 === 0, cad);
+  check('gametic re-anchors to 0 at G_InitNew alongside leveltime — demo-drift fix',
+    cad.g2 === 0 && cad.l2 === 0, cad);
 
   // Phase behavior at the action seam: an aligned gametic burns exactly 1 roll
   // (th.tics -= P_Random()&3, p_enemy.c:1043); a misaligned one returns before

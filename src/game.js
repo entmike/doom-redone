@@ -6190,6 +6190,20 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
     G.playeringame = [true, false, false, false];
     G.secretexit = false; G.didsecret = false;             // fresh episode start
     G.paused = false;
+    // ⚠ DEVIATION from C — gametic anchor (2026-12-13 demo-drift sweep): C
+    // never resets gametic (d_main counts every tic since launch, including
+    // title/intermission gaps via TryRunTics), so A_Tracer's (gametic&3) trail
+    // phase — and its 6-roll consumption per aligned tic (puff 4 + smoke 2,
+    // audit #2) — depends on session history even C cannot reproduce (title
+    // dwell). The port runs no G_Ticker in gaps, so it cannot match C's
+    // counter value either. Anchoring to 0 at level start keeps the gate class
+    // identical (every 4th tic) AND makes record→replay + cross-session demos
+    // bit-reproducible — proven by tools/do-demo-repro.js (pre-fix the
+    // carry-over replay diverged at the first tracer injection, prndindex ±6;
+    // post-fix all runs identical). gametic's only sim consumer is A_Tracer
+    // (sweep-verified); p_saveg.c never serializes it. Item-2's "never reset"
+    // pin (test-rng) flips to "re-anchored at InitNew".
+    G.gametic = 0;
     M_ClearRandomX();
     loadLevel();
   }
