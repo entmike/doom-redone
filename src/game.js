@@ -5966,15 +5966,20 @@
       if (!player.usedown) { player.usedown = true; P_UseLines(player); }
     } else player.usedown = false;
     P_MovePsprites(player);
-    // power counters (only pw_strength/invul semantics in scope)
+    // Counters, time dependent power ups (p_user.c:336-356) — C-literal
+    // per-power ifs, NOT a sweeping loop (movement-audit finding #3): the loop
+    // form's else branch decremented the allmap power (index 4), killing the
+    // MAP artifact in one tic and starving am_map.js's GRAYS+3 unmapped-wall
+    // consumer (am_map.c:1160). C never decrements it — the artifact persists
+    // the whole level. strength counts up; invulnerability, invisibility (MF_SHADOW
+    // clears on the tic it reaches 0), infrared, ironfeet count down.
     if (player.powers[pw_strength]) player.powers[pw_strength]++;
-    for (var i = 1; i < 6; i++) {
-      if (player.powers[i]) {
-        if (i === pw_invisibility) { if (!--player.powers[i]) player.mo.flags &= ~MF_SHADOW; }
-        else if (i === pw_ironfeet) { if (!--player.powers[i]) { } }
-        else player.powers[i]--;
-      }
+    if (player.powers[pw_invulnerability]) player.powers[pw_invulnerability]--;
+    if (player.powers[pw_invisibility]) {
+      if (!--player.powers[pw_invisibility]) player.mo.flags &= ~MF_SHADOW;
     }
+    if (player.powers[pw_infrared]) player.powers[pw_infrared]--;
+    if (player.powers[pw_ironfeet]) player.powers[pw_ironfeet]--;
     if (player.damagecount) player.damagecount--;
     if (player.bonuscount) player.bonuscount--;
     player.fixedcolormap = 0;
