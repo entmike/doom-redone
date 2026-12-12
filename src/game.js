@@ -2892,13 +2892,13 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
               door.sector.specialdata = null; P_RemoveThinker(door.thinker); break;
             default: break;
           }
-        } else if (res === crushed) {
-          switch (door.type) {
-            case blazeRaise: case normal:
-              door.direction = 0; door.topcountdown = door.topwait; break;
-            default: door.sector.specialdata = null; P_RemoveThinker(door.thinker); break;
-          }
         }
+        // ⚠ NO crushed branch here — C's case 1 (p_doors.c:157-203) handles
+        // only pastdest; a blocked rising door is simply retried next tic
+        // (crush damage comes from T_MovePlane/P_ChangeSector itself). The
+        // port once grew an else-if crushed arm (freeze+wait for normal/
+        // blazeRaise, full removal otherwise) that does not exist in the
+        // gospel — removed 2026-12-13 (demo-drift sweep).
         break;
     }
   }
@@ -4142,6 +4142,37 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
   }
   G.P_UpdateSpecials = P_UpdateSpecials;
 
+  // P_SpawnDoorCloseIn30 / P_SpawnDoorRaiseIn5Mins (p_doors.c:505-565) —
+  // dedicated sector-special spawners. C's special 10 is a NORMAL-type door
+  // that sits still 30s (direction 0, countdown 30*35) then closes and
+  // unlinks; special 14 is direction 2 (initial wait) with topheight =
+  // FindLowestCeiling−4FU and countdown 5*60*35. Both helpers CLEAR
+  // sector->special (unlike the P_SpawnSpecials loop) and set specialdata.
+  // The port once routed 10/14 through EV_DoDoor with the wrong type and
+  // geometry (close30ThenOpen semantics; raw ceilingheight) — fixed
+  // 2026-12-13 (demo-drift sweep).
+  function P_SpawnDoorCloseIn30(sector) {
+    var door = { thinker: null, sector: sector, type: normal, direction: 0,
+      speed: VDOORSPEED, topcountdown: 30 * 35, topwait: VDOORWAIT, topheight: 0 };
+    door.thinker = door;
+    door.function = T_VerticalDoor;
+    P_AddThinker(door);
+    sector.specialdata = door;
+    sector.special = 0;                                    // p_doors.c:514
+  }
+  function P_SpawnDoorRaiseIn5Mins(sector) {
+    var door = { thinker: null, sector: sector, type: raiseIn5Mins, direction: 2,
+      speed: VDOORSPEED, topcountdown: 5 * 60 * 35, topwait: VDOORWAIT,
+      topheight: P_FindLowestCeilingSurrounding(sector) - 4 * FU };
+    door.thinker = door;
+    door.function = T_VerticalDoor;
+    P_AddThinker(door);
+    sector.specialdata = door;
+    sector.special = 0;
+  }
+  G.P_SpawnDoorCloseIn30 = P_SpawnDoorCloseIn30;
+  G.P_SpawnDoorRaiseIn5Mins = P_SpawnDoorRaiseIn5Mins;
+
   // ---------------------------------------------------------------- P_SpawnSpecials (p_spec.c:1239)
   function P_SpawnSpecials() {
     levelTimer = false;                                    // -avg/-timer: not applicable
@@ -4158,10 +4189,10 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
           continue;                                         // do NOT clear
         case 8: P_SpawnGlowingLight(sector); break;
         case 9: G.totalsecret++; break;                     // SECRET SECTOR
-        case 10: EV_DoDoor({ tag: sector.tag }, close30ThenOpen); break;
+        case 10: P_SpawnDoorCloseIn30(sector); break;
         case 12: P_SpawnStrobeFlash(sector, SLOWDARK, 1); break;
         case 13: P_SpawnStrobeFlash(sector, FASTDARK, 1); break;
-        case 14: EV_DoDoor({ tag: sector.tag }, raiseIn5Mins); break;
+        case 14: P_SpawnDoorRaiseIn5Mins(sector); break;
         case 17: P_SpawnFireFlicker(sector); break;
         case 0: break;
         default: break;                                     // C I_errors; port: leave in place
@@ -4606,8 +4637,13 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
       P_SetMobjState(target, target.info.painstate);
     }
     target.reactiontime = 0;
-    if ((!target.threshold /*|| target.type === MT_VILE*/) &&
-      source && source !== target /*&& source.type !== MT_VILE*/) {
+    // p_inter.c:905-908 — BOTH VILE clauses are gospel: a VILE target
+    // re-acquires even with threshold set, and a VILE SOURCE never
+    // re-targets its victims (vile fire doesn't make victims chase the
+    // burner). The port once had the target clause commented out and the
+    // source clause missing entirely (2026-12-13 demo-drift sweep).
+    if ((!target.threshold || target.type === MT_VILE) &&
+      source && source !== target && source.type !== MT_VILE) {
       target.target = source;
       target.threshold = BASETHRESHOLD;
       if (target.state === states[target.info.spawnstate] && target.info.seestate !== 0)

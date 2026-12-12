@@ -45,7 +45,7 @@ function scriptTics(n) {
   return cmds;
 }
 
-const TICS = 301;
+const TICS = 901;
 
 function setupScenario(run) {
   // Skeleton type 5 (MT_UNDEAD slot — S_SKEL_MISS3 -> A_SkelMissile ->
@@ -70,6 +70,8 @@ function snapshot(run) {
     var pl = G.players[0], mo = pl.mo;
     var parts = ['P', mo.x, mo.y, mo.z, mo.angle, mo.momx, mo.momy, mo.momz,
       mo.state ? mo.state.num : -1, pl.health, pl.playerstate, pl.viewheight,
+      'W', pl.readyweapon, pl.powers.join(''), pl.ammo.join(','),
+      pl.cards.join(''), pl.armorpoints,
       'G', G.gametic, G.leveltime,
       'R', (typeof prndindex !== 'undefined' ? prndindex : -1)];
     var th = G.liveThinkers(), tracers = 0;
@@ -95,7 +97,7 @@ function combatRun(run, setupNote) {
     // Deterministic tracer guarantee: fire A_SkelMissile at fixed tics while
     // the skeleton lives (organic AI attacks only ADD rolls, identically in
     // both runs — the injection pins the phase-sensitive traffic).
-    if (t === 40 || t === 90 || t === 140) {
+    if (t === 40 || t === 90 || t === 140 || t === 300 || t === 500 || t === 700) {
       const fired = run(`(function () {
         var th = G.liveThinkers();
         for (var i = 0; i < th.length; i++)
@@ -158,7 +160,7 @@ let ok = true;
 if (dAB) {
   ok = false;
   console.log(`FAIL: fresh runs diverge at tic ${dAB.tick} field ${dAB.field}: A=${dAB.a} B=${dAB.b}`);
-} else console.log('ok   - fresh runs bit-identical (301 tics, combat + tracers)');
+} else console.log(`ok   - fresh runs bit-identical (${TICS} tics, combat + tracers)`);
 
 if (dAC) {
   ok = false;
