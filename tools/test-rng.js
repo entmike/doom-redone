@@ -139,5 +139,63 @@ check('P_CheckMissileRange: normal monster in range burns exactly 1 roll',
 check('P_CheckMissileRange: MT_SPIDER halved-dist burns exactly 1 roll',
   mrRolls(ENUMS.MT_SPIDER, 300 * 65536) === 1);
 
+// ---- 5. A_Tracer gate: monotonic G.gametic, NOT leveltime (audit #2) -------
+// C p_enemy.c:1029 `if (gametic & 3) return;` — gametic (g_game.c:123) is the
+// master tic counter, incremented once per executed tic (d_main.c:384 caller
+// side) and NEVER reset; leveltime (p_tick.c:157) zeroes at every level load,
+// so gating on it re-phased the rocket trail + its P_Random()&3 consumption.
+{
+  const gsrc = fs.readFileSync(path.join(root, 'src/game.js'), 'utf8');
+  const at = gsrc.slice(gsrc.indexOf('function A_Tracer'));
+  check('A_Tracer source pin: gates on G.gametic & 3 (p_enemy.c:1029), never leveltime',
+    /if \(G\.gametic & 3\) return;/.test(at.slice(0, 400)) &&
+    !/G\.leveltime/.test(at.slice(0, 400)));
+  check('G_Ticker tail increments G.gametic once per tic (after P_Ticker)',
+    /P_Ticker\(\);\s*\n(?:[^\n]*\n)*?[^\S\n]*G\.gametic\+\+;/.test(gsrc));
+
+  // Cadence + non-reset: 10 G_Ticker tics move both counters; the level-load
+  // seam (G_InitNew -> loadLevel zeroes leveltime) must leave gametic running.
+  const cad = run(`(function () {
+    var g0 = G.gametic, l0 = G.leveltime;
+    var empty = {forwardmove:0, sidemove:0, angleturn:0, buttons:0};
+    for (var i = 0; i < 10; i++) G.G_Ticker(empty);
+    var g1 = G.gametic, l1 = G.leveltime;
+    G.G_InitNew(2,1,1);                    // level-load seam (currentMapJson persists)
+    return { g0: g0, g1: g1, l0: l0, l1: l1, g2: G.gametic, l2: G.leveltime };
+  })()`);
+  check('gametic cadence: +10 over 10 G_Ticker tics (leveltime parallels while unpaused)',
+    cad.g1 - cad.g0 === 10 && cad.l1 - cad.l0 === 10, cad);
+  check('gametic survives a level load (leveltime resets to 0) — audit #2',
+    cad.g2 === cad.g1 && cad.l2 === 0, cad);
+
+  // Phase behavior at the action seam: an aligned gametic burns exactly 1 roll
+  // (th.tics -= P_Random()&3, p_enemy.c:1043); a misaligned one returns before
+  // ANY spawn/roll. Actor = MT_POSSESSED (type 1, proven spawnable here) —
+  // A_Tracer is type-agnostic (x/y/z/angle/mom/info.speed + live tracer).
+  function tracerRolls(aligned) {
+    return run(`(function () {
+      var p = G.players[0].mo;
+      var rk = P_SpawnMobj(p.x, p.y + 64 * 65536, p.z, 1);
+      rk.tracer = p;
+      G.gametic = ${aligned ? 8 : 9};      // &3 == 0 vs != 0
+      var calls = 0, eng = P_Random;
+      P_Random = function () { calls++; return eng(); };
+      G.P_Random = P_Random;
+      try { G.ACTIONS.A_Tracer(rk); } finally { P_Random = eng; G.P_Random = eng; }
+      P_RemoveMobj(rk);
+      return calls;
+    })()`);
+  }
+  const rOn = tracerRolls(true), rOff = tracerRolls(false);
+  // The gate (line 1) returns BEFORE any spawn/roll when misaligned, so the
+  // two polarities ARE the invariant: 0 vs the full gospel budget.
+  // Budget composition: 6 = puff(4: z-jitter 2 + lastlook 1 [p_mobj.c:506]
+  // + tics 1) + smoke(2: lastlook 1 + tics 1) — every component gospel-verified.
+  check('A_Tracer phase: misaligned gametic returns before ANY spawn/roll (0 rolls)',
+    rOff === 0, { rOn, rOff });
+  check('A_Tracer phase: aligned gametic burns the full gospel budget 6 (puff 4 + smoke 2)',
+    rOn === 6, { rOn, rOff });
+}
+
 console.log(failures ? 'RNG-FAIL ' + failures : 'RNG-OK all passed');
 process.exit(failures ? 1 : 0);

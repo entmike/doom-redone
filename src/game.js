@@ -1484,6 +1484,14 @@
   G.menuactive = false; G.automapactive = false;
   G.playeringame = [true, false, false, false];
   G.consoleplayer = 0; G.leveltime = 0;
+  // g_game.c:123 — gametic: MONOTONIC master tic counter, incremented once per
+  // executed tic at G_Ticker's tail (mirrors the caller-side `G_Ticker();
+  // gametic++;` in d_main.c:384). NEVER reset: loadLevel zeroes leveltime but
+  // not this; g_game.c:470 only snapshots it (levelstarttic = gametic).
+  // A_Tracer's `gametic & 3` trail gate reads it (movement-audit finding #2
+  // fix): gating on leveltime re-phased the rocket trail and its
+  // P_Random()&3 consumption at every level load, breaking C's RNG interleave.
+  G.gametic = 0;
   G.totalkills = 0; G.totalitems = 0; G.totalsecret = 0;
   G.respawnmonsters = false; G.fastparm = false; G.soundblocks = false;
   G.levelExit = false;
@@ -5302,7 +5310,10 @@
   //     contains none; ported verbatim per brief ("copy whatever the C ACTUALLY
   //     says"). Exit handling = G_ExitLevel for eps 2/3 (SIGIL 7 falls through).
   //
-  // gametic → G.leveltime (port has no gametic; P_Ticker increments leveltime).
+  // gametic → G.gametic (monotonic master tick; G_Ticker-tail increment). The
+  // port once substituted G.leveltime here — fixed per movement-audit finding
+  // #2 (leveltime resets per level, re-phasing A_Tracer's trail + its
+  // P_Random()&3 consumption vs C's session-long gametic).
   // P_CheckSight → G.P_CheckSight; thing-position → G.P_UnsetThingPosition /
   // G.P_SetThingPosition (engine-provided, as elsewhere in game.js).
   // ============================================================================
@@ -5357,7 +5368,7 @@
 
   // p_enemy.c:1021 — homing tracer (C has no static distance helper)
   function A_Tracer(actor) {
-    if (G.leveltime & 3) return;                             // C: gametic & 3
+    if (G.gametic & 3) return;                              // C: gametic & 3 (p_enemy.c:1029) — monotonic master tick, NOT leveltime (audit #2)
     P_SpawnPuff(actor.x, actor.y, actor.z);
     var th = P_SpawnMobj((actor.x - actor.momx) | 0, (actor.y - actor.momy) | 0, actor.z, MT_SMOKE);
     th.momz = FU;
@@ -6274,6 +6285,16 @@
       cmd.buttons = ticcmd.buttons | 0;
     }
     P_Ticker();
+    // d_main.c:384 / TryRunTics — the caller runs `G_Ticker(); gametic++;`:
+    // one increment per executed tic, INCLUDING tics where P_Ticker early-
+    // returned (paused / menuactive — C's G_Ticker still ran, so gametic
+    // still counted). Folded into the tail here so vm-driven tests calling
+    // G_Ticker directly see the same cadence. Monotonic — no reset seam
+    // touches it. Residual vs C: C's TryRunTics also ticks (counts) during
+    // title/intermission/finale/wipe gaps; the port runs no G_Ticker there
+    // (pre-existing no-catch-up architecture), so the session phase offset
+    // differs by gap length — deterministic either way.
+    G.gametic++;
   }
   G.G_Ticker = G_Ticker;
   function P_Ticker() {
