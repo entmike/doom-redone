@@ -234,6 +234,7 @@ function R_InitData() {
     var k, d, i;
     texturenames = Object.keys(ASSETS.textures);   // numtextures order
     numtextures = texturenames.length;
+    texMips = null; texMipStrides = null;    // DEVIATION (texture-scaling): LOD cache dies with every (re)load / WAD swap
     for (i = 0; i < texturenames.length; i++) {
         d = ASSETS.textures[texturenames[i]];
         var px = b64decode(d[2]);
@@ -1026,10 +1027,12 @@ var RW = 320, RH = 200, RK = 256;   // physical width / height / row capacity
 // DEVIATION (texture-scaling experimental): texture sampling mode for
 // SOLID WALL columns (mid/top/bottom segments). 0 = ORIGINAL — vanilla
 // nearest-texel through the colormap LUT, byte-identical default;
+// 1 = MIPMAP — per-column LOD on an index-averaged chain (lighting still
+// resolves per-pixel through PIX_LUT[(cm+idx)]; only texel SELECTION
+// changes — kills distant-wall minification shimmer);
 // 2 = SMOOTH — v-axis linear magnification filter (2-tap RGB blend AFTER
 // the LUT, so colormaps/lighting stay exact; u is constant within a screen
-// column, so no horizontal term is needed). 1 is RESERVED for the upcoming
-// MIPMAP mode (setTexScale rejects it until then). Masked/post columns,
+// column, so no horizontal term is needed). Masked/post columns,
 // sprites, sky and flats stay ORIGINAL in v1: posts hold 255-hole
 // sentinels normalized to index 0, so v-blending across post gaps would
 // bleed black into sprite edges. Browser-local render state like viewpitch:
@@ -1037,7 +1040,7 @@ var RW = 320, RH = 200, RK = 256;   // physical width / height / row capacity
 var TEX_SCALE_MODE = 0;
 function setTexScale(m) {
     m = m | 0;
-    if ((m !== 0 && m !== 2) || m === TEX_SCALE_MODE) return false;
+    if ((m !== 0 && m !== 1 && m !== 2) || m === TEX_SCALE_MODE) return false;
     TEX_SCALE_MODE = m;
     return true;
 }
@@ -1205,8 +1208,10 @@ function R_ExecuteSetViewSize() {
     // DEVIATION (texture-scaling): the WALL-segment drawer is mode-aware.
     // colfunc/basecolfunc stay the vanilla selector — R_DrawMaskedColumn,
     // sprites and every other consumer must sample UNFILTERED.
+    if (TEX_SCALE_MODE === 1) texBuildMips();   // lazy chain (R_InitData invalidates on WAD swaps)
     wallcolfunc = detailshift ? R_DrawColumnLow
-        : (TEX_SCALE_MODE === 2 ? R_DrawColumnSmooth : R_DrawColumn);
+        : (TEX_SCALE_MODE === 2 ? R_DrawColumnSmooth
+        : (TEX_SCALE_MODE === 1 ? R_DrawColumnMip : R_DrawColumn));
     fuzzcolfunc = R_DrawFuzzColumn;    // 1.10: NO fuzz-low variant
     transcolfunc = R_DrawTranslatedColumn;
     spanfunc = detailshift ? R_DrawSpanLow : R_DrawSpan;
@@ -1520,7 +1525,7 @@ function R_SetupFrame(player) {
 // ===========================================================================
 var dc_x = 0, dc_yl = 0, dc_yh = 0;
 var dc_iscale = 0, dc_texturemid = 0, dc_colormap = 0;
-var dc_source = null, dc_srcoff = 0, dc_translation = null;
+var dc_source = null, dc_srcoff = 0, dc_translation = null, dc_texid = -1;
 var ds_y = 0, ds_x1 = 0, ds_x2 = 0, ds_colormap = 0;
 var ds_xfrac = 0, ds_yfrac = 0, ds_xstep = 0, ds_ystep = 0, ds_source = null;
 var wallcolfunc = null;    // DEVIATION (texture-scaling): mode-aware WALL drawer
@@ -1603,6 +1608,79 @@ function R_DrawColumnSmooth() {
             |  ((r0 + (((r1 - r0) * w + 0x8000) >> 16)) & 0xff);
         dest += RW;
         frac = (frac + fracstep) | 0;
+    } while (count--);
+}
+// --- DEVIATION (texture-scaling): MIPMAP mode (TEX_SCALE_MODE === 1) -------
+// Per-column LOD filtering of SOLID wall columns. The chain stores PALETTE
+// INDICES (box-averaged 2x2, edge-clamped), so per-pixel lighting still
+// resolves through PIX_LUT[(cm+idx)] exactly like vanilla — only texel
+// SELECTION changes. Level 0 is the vanilla column-major blob itself
+// (texturepix[t], no copy); halving stops at 1x1 or depth 8. R_InitData
+// nulls the cache on every (re)load / WAD swap, and the dispatch rebuilds
+// lazily — no cost unless mode 1 is actually selected.
+var texMips = null;         // texMips[t] = [L0 blob, L1, ...]
+var texMipStrides = null;   // rows-per-level (= column stride) per texture
+
+// Pure 2x2 index box-average of one column-major level — extracted so the
+// gate can unit-test it; edge tiles replicate (min clamp).
+function mipHalf(p, cols, rows) {
+    var oc = cols >> 1 || 1, orw = rows >> 1 || 1;
+    var out = new Uint8Array(oc * orw);
+    for (var c = 0; c < oc; c++) {
+        var c0 = Math.min(2 * c, cols - 1), c1 = Math.min(2 * c + 1, cols - 1);
+        for (var r = 0; r < orw; r++) {
+            var r0 = Math.min(2 * r, rows - 1), r1 = Math.min(2 * r + 1, rows - 1);
+            out[c * orw + r] = (p[c0 * rows + r0] + p[c1 * rows + r0]
+                              + p[c0 * rows + r1] + p[c1 * rows + r1]) >> 2;
+        }
+    }
+    return out;
+}
+function texBuildMips() {
+    if (texMips) return;
+    texMips = []; texMipStrides = [];
+    for (var t = 0; t < numtextures; t++) {
+        var p = texturepix[t], rows = texturestride[t] | 0;
+        var cols = rows > 0 ? (p.length / rows) | 0 : 1;
+        var chain = [p], strides = [rows], depth = 1;
+        while (cols > 1 && rows > 1 && depth < 8) {
+            var nx = mipHalf(p, cols, rows);
+            var nr = (rows >> 1) || 1, nc = (cols >> 1) || 1;
+            chain.push(nx); strides.push(nr);
+            p = nx; rows = nr; cols = nc; depth++;
+        }
+        texMips[t] = chain; texMipStrides[t] = strides;
+    }
+}
+// DEVIATION (texture-scaling): MIPMAP wall-column drawer. LOD per column
+// from |dc_iscale| (texture rows per screen pixel, 16.16): lod = max L with
+// step >= FRACUNIT<<(L+1), clamped to the chain; magnification (step <
+// FRACUNIT) pins level 0. u = the column's own texel >> lod (R_GetColumn
+// guarantees dc_srcoff = col*stride). v wraps at the LEVEL's row count with
+// negative-safe modulo — NOTE the deliberate divergence from vanilla's
+// &127 (which bleeds into the next column when h<128); level clamp+wrap is
+// self-consistent for the filtered path.
+function R_DrawColumnMip() {
+    var count = dc_yh - dc_yl;
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
+    if (TEX_SCALE_MODE !== 1 || !texMips) return;          // dispatch guard
+    var levels = texMips[dc_texid], strides = texMipStrides[dc_texid];
+    if (!levels) return;                                    // unknown tex: skip (defensive)
+    var s0 = texturestride[dc_texid];
+    var step = dc_iscale < 0 ? -dc_iscale : dc_iscale;
+    var lod = 0;
+    while (lod + 1 < levels.length && step >= (FRACUNIT << (lod + 1))) lod++;
+    var offL = ((((dc_srcoff / s0) | 0) >> lod) * strides[lod]) | 0;
+    var lev = levels[lod], rowsL = strides[lod];
+    var vshift = FRACBITS + lod, cm = dc_colormap;
+    var dest = ylookup[dc_yl] + columnofs[dc_x];
+    var frac = (dc_texturemid + (dc_yl - centery) * dc_iscale) | 0;
+    do {
+        var v = (frac >> vshift) % rowsL;
+        if (v < 0) v += rowsL;
+        viewbuffer[dest] = PIX_LUT[(cm + lev[offL + v]) & 0xff];
+        dest += RW;
+        frac = (frac + dc_iscale) | 0;
     } while (count--);
 }
 
@@ -2251,7 +2329,7 @@ function R_RenderSegLoop() {
             dc_yl = yl; dc_yh = yh;
             dc_texturemid = rw_midtexturemid;
             var c = R_GetColumn(midtexture, texturecolumn);
-            dc_source = c[0]; dc_srcoff = c[1];
+            dc_source = c[0]; dc_srcoff = c[1]; dc_texid = midtexture;
             wallcolfunc();
             ceilingclip[rw_x] = viewheight;
             floorclip[rw_x] = -1;
@@ -2264,7 +2342,7 @@ function R_RenderSegLoop() {
                     dc_yl = yl; dc_yh = mid;
                     dc_texturemid = rw_toptexturemid;
                     var c2 = R_GetColumn(toptexture, texturecolumn);
-                    dc_source = c2[0]; dc_srcoff = c2[1];
+                    dc_source = c2[0]; dc_srcoff = c2[1]; dc_texid = toptexture;
                     wallcolfunc();
                     ceilingclip[rw_x] = mid;
                 } else ceilingclip[rw_x] = yl - 1;
@@ -2278,7 +2356,7 @@ function R_RenderSegLoop() {
                     dc_yl = mid; dc_yh = yh;
                     dc_texturemid = rw_bottomtexturemid;
                     var c3 = R_GetColumn(bottomtexture, texturecolumn);
-                    dc_source = c3[0]; dc_srcoff = c3[1];
+                    dc_source = c3[0]; dc_srcoff = c3[1]; dc_texid = bottomtexture;
                     wallcolfunc();
                     floorclip[rw_x] = mid;
                 } else floorclip[rw_x] = yh + 1;

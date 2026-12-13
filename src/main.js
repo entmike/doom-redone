@@ -140,9 +140,10 @@ function initResolution() {
 // DEVIATION (texture-scaling experimental): wall-texture filtering mode.
 // Mirrors applyResolution's chain minus the realloc (mode needs no new
 // buffers — R_ExecuteSetViewSize re-dispatches wallcolfunc only).
-// 0 = original (byte-identical default), 2 = smooth; 1 reserved (mipmap).
+// 0 = original (byte-identical default), 1 = mipmap (per-column LOD),
+// 2 = smooth (v-axis bilinear).
 function applyTexScale(m) {
-  m = (+m || 0) === 2 ? 2 : 0;
+  m = (+m || 0); if (m !== 1 && m !== 2) m = 0;
   if (!setTexScale(m)) {                  // unchanged/invalid: still sync UI
     const el0 = document.getElementById('ch-texscale');
     if (el0) el0.value = String(TEX_SCALE_MODE);
