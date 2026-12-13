@@ -499,6 +499,10 @@ function loadMap(jsonObj) {
     // hot WAD swap, demo start) re-centers the horizon. Pitch is browser-
     // local render state — never in a ticcmd, never in a savegame.
     viewpitch = 0;
+    viewpitchTarget = 0;    // DEVIATION free-look: the eased TARGET dies with it — a stale
+                            // target would glide the old tilt back into the fresh level
+                            // within seconds (R_UpdatePitch), leaking freelook into demo
+                            // playback (the vanilla view) and every other level load.
     pitchRowsApplied = null;
     pitchSway = 0;          // sway resets with it (rest == exact pin)
     R_InitData();

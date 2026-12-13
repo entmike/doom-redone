@@ -248,7 +248,9 @@ function drawState() {
     // DEVIATION free-look: keyboard pitch (PageUp = up, PageDown = down),
     // held-impulse per RENDERED frame; menu open suspends it (the mouse path
     // is likewise inert there — menus release the pointer lock).
-    if (freelookEnabled && typeof viewpitch !== 'undefined') {
+    // DEVIATION free-look: demo playback keeps the VANILLA view — freelook
+    // input is suppressed while G.demoplayback (attract demos included).
+    if (freelookEnabled && !G.demoplayback && typeof viewpitch !== 'undefined') {
       const kd = (keys['PageUp'] ? 1 : 0) - (keys['PageDown'] ? 1 : 0);
       if (kd && !(window.MEN && MEN.menuactive)) {
         const t = performance.now();
@@ -431,7 +433,9 @@ let keyPitchAt = 0;                    // timestamp of the last applied frame
 window.addEventListener('mousemove', e => {
   if (document.pointerLockElement !== canvas) return;
   mousex += e.movementX;
-  if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
+  // DEVIATION free-look: demo playback keeps the VANILLA view — pitch input
+  // is suppressed while G.demoplayback (attract demos included).
+  if (freelookEnabled && !G.demoplayback && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
     const gain = FREELOOK_PITCH_ROWS_PER_PX * (mouseSensitivity + 5) / 10;
     // eased: the target moves now; viewpitch glides to it frame by frame
     R_NudgeViewPitch(-e.movementY * gain);
