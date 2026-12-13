@@ -437,7 +437,13 @@ function P_UnsetThingPosition(mobj) {
         else if (mobj._blkIdx >= 0) blocklinks[mobj._blkIdx] = mobj.bnext;
         else if (mobj._blkIdx === -1) thingHeadNode.bnext = mobj.bnext;
     }
-    mobj.snext = mobj.sprev = mobj.bnext = mobj.bprev = null;
+    // TREE FIDELITY (p_maputl.c P_UnsetThingPosition): a removed thing's OWN
+    // snext/sprev/bnext/bprev are NOT cleared. P_BlockThingsIterator captures
+    // bnext after func, so a thing removed mid-iteration (item pickup) must
+    // not break the walk — DEMO2 tick 230: the solid corpse behind a picked-up
+    // drop was silently skipped when bnext was nulled here, letting the player
+    // escape the blocking hit; the tree (linuxdoom-1.10) blocks. Engine-only
+    // bookkeeping fields are still reset (no tree analogues).
     mobj._secList = null; mobj._blkIdx = undefined;
 }
 // p_map.c P_SetThingPosition — link into blockmap cell + sector thinglist
@@ -809,11 +815,17 @@ function P_BlockLinesIterator(x, y, func) {
     var offset = y * bmapwidth + x;
     // C: offset = *(blockmap+offset) with blockmap = blockmaplump+4, i.e. the
     // table entry (absolute index into blockmaplump) read at lump[4+cell].
-    // This map's BLOCKMAP lists are [count id0 id1 ... -1] (gen_map.py);
-    // vanilla lists have no count word, so skip one short to reproduce
-    // p_maputl.c's iteration: for (list = ...; *list != -1; list++)
-    //     ld = &lines[*list];
-    offset = blockmaplump[4 + offset] + 1;
+    // VERIFIED QUIRK — do not "fix": every cell list in the retail DOOM1.WAD
+    // v1.9 shareware (sha256 1d7d43be...cac771, hash-verified canonical) begins
+    // with word 0, and vanilla engines read that 0 as line id 0 — a candidate
+    // in EVERY cell. The infinite-line side tests in PIT_AddLineIntercepts make
+    // it mostly harmless, but it provably flips marginal outcomes (DEMO1 tic 599
+    // wall-slide, tic 805 kill — choco/prboom/linuxdoom-1.10 all agree). The
+    // reference tree is gospel, so the word is read verbatim, never skipped.
+    // (An earlier "+1 to skip a gen_map count word" here was based on a false
+    // premise: wads/doom1.wad is retail, not gen_map output. gen_map.py now
+    // writes vanilla lists too.)
+    offset = blockmaplump[4 + offset];
     for (var p = offset; blockmaplump[p] !== -1; p++) {
         var ld = linedefs[blockmaplump[p]];
         if (ld.validcount === validcount) continue;

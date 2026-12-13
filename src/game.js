@@ -1663,21 +1663,39 @@
   }
   def("P_SetThingPosition", P_SetThingPosition);
   def("P_UnsetThingPosition", P_UnsetThingPosition);
+  // R_PointOnSide — r_main.c:162 EXACT: axis-aligned node cases, int32
+  // overflow shortcut, duplicated cross product. Follows the
+  // P_PointOnLineSide override precedent below (engine.js copies diverge;
+  // C wins per ARCHITECTURE.md).
+  function R_PointOnSide(x, y, node) {
+    if (!node.dx) { if (x <= node.x) return node.dy > 0 ? 1 : 0; return node.dy < 0 ? 1 : 0; }
+    if (!node.dy) { if (y <= node.y) return node.dx < 0 ? 1 : 0; return node.dx > 0 ? 1 : 0; }
+    var dx = (x - node.x) | 0, dy = (y - node.y) | 0;
+    if (((node.dy ^ node.dx ^ dx ^ dy) & 0x80000000))
+      return ((node.dy ^ dx) & 0x80000000) ? 1 : 0;
+    var left = G.FixedMul(node.dy >> FRACBITS, dx);
+    var right = G.FixedMul(dy, node.dx >> FRACBITS);
+    return right < left ? 0 : 1;
+  }
+  // R_PointInSubsector — r_main.c:795 EXACT: BSP descent from the root
+  // (numnodes-1) through R_PointOnSide, leaf when nodenum & 0x8000.
+  // The previous inline comparator lacked the axis-aligned-node cases and
+  // the overflow shortcut and compared swapped operands: it agreed with C
+  // everywhere except boundary/coincident points — and DEMO1 tic 2094
+  // (player stepping onto the stair septets at (-726,827)u) flipped one
+  // split -> wrong subsector -> floorz pinned to the bottom sector
+  // (-6815744 instead of -2097152) -> player free-fell under gravity
+  // instead of stair-snapping (z diverged at 2105, x/y at 2106, friction
+  // onset 2 tics late).
   def("R_PointInSubsector", function (x, y) {
-    var m = md(), nodes = m.nodes;
-    if (m.numnodes === 0 || nodes.length === 0) return 0;
-    var n = nodes[nodes.length - 1];
-    while (!(n.isSubsector !== undefined ? n.isSubsector : (n.children === undefined))) {
-      // R_PointOnSide (r_main.c): sign of cross product of node dx,dy
-      var left = FixedMul(y - n.y, (n.dx >> FRACBITS)) ;
-      var right = FixedMul((n.dy >> FRACBITS), x - n.x);
-      if (right < left) n = n.front || m.nodes[n.children[0]] || m.subsectors[n.children[0] & 0x7fff];
-      else n = n.back || m.nodes[n.children[1]] || m.subsectors[n.children[1] & 0x7fff];
-      if (n.subsector !== undefined || n.sector !== undefined && n.firstline === undefined) { n.isSubsector = true; break; }
-      if (n.isSubsector) break;
+    var m = md();
+    if (m.numnodes === 0 || m.nodes.length === 0) return m.subsectors[0];
+    var nodenum = m.numnodes - 1;
+    while (!(nodenum & 0x8000)) {                              // NF_SUBSECTOR
+      var node = m.nodes[nodenum];
+      nodenum = node.children[R_PointOnSide(x, y, node)];
     }
-    if (n.isSubsector) return n.num !== undefined ? n.num : (n.index || 0);
-    return n;
+    return m.subsectors[nodenum & ~0x8000];
   });
   // P_PointOnLineSide — p_maputl.c:58 EXACT, incl. the overflow fast path.
   // Unconditional override: engine.js's copy inverts two branches vs C
@@ -2476,6 +2494,13 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
     angle = angle >>> 0;
     angle >>= 0;
     var ang = (angle >>> 19) & 0x1fff;
+    shootthing = t1;                                   // p_map.c:1057 — REQUIRED: PTR_AimTraverse/PTR_ShootTraverse
+                                                       // self-skip (th == shootthing) depends on this stale-slot write.
+                                                       // Missing it left shootthing = last P_LineAttack's shooter, so
+                                                       // P_BulletSlope's probes could target the player (cone midpoint
+                                                       // 0) instead of the first monster — flipping marginal hits
+                                                       // (DEMO1 tic 1033: port killed a zombie the oracle's slope -5086
+                                                       // missed; cascaded into tic 1319 sergeant divergence).
     var x2 = (t1.x + (distance >> FRACBITS) * fcos(ang)) | 0; // plain int mul (p_map.c:581)
     var y2 = (t1.y + (distance >> FRACBITS) * fsin(ang)) | 0;
     shootz = (t1.z + (t1.height >> 1) + 8 * FU) | 0;
@@ -4006,8 +4031,14 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
     var line = linedefs[linenum], ok;
     if (!thing.player) {
       switch (thing.type) {                                // missiles must not trigger
-        case -3: return;                                    // (missile types not ported)
-      }
+        case MT_ROCKET: case MT_PLASMA: case MT_BFG:       // p_spec.c:500-507 EXACT —
+        case MT_TROOPSHOT: case MT_HEADSHOT: case MT_BRUISERSHOT:
+          return;                                          // the old `case -3` never
+      }                                                    // matched any real type, so
+      // rockets triggered doors/lifts 25 tics early (DEMO1
+      // tic 2061: rocket crossed linedef 161 special 88 →
+      // specialdata on the stair lift while the tree excluded
+      // it; cascaded into floorz/z/x-y divergence at 2094+).
       ok = 0;
       switch (line.special) {
         case 39: case 97: case 125: case 126: case 4: case 10: case 88:
