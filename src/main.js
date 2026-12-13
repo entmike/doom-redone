@@ -528,10 +528,29 @@ function relockCanvas(retries) {
     else done(true);    // legacy sync API (no promise): trust pointerlockchange
   } catch (e) { done(false); }
 }
+// DEVIATION (ux): Ctrl+Alt releases the mouse cursor from the game.
+// Pointer-lock release is otherwise Esc-only (which the browser eats while
+// locked) and Esc doubles as the menu key here. The SECOND key of a
+// Ctrl->Alt (or Alt->Ctrl) sequence carries both modifier flags, so one
+// listener catches the combo and any Ctrl+Alt+<key>. No preventDefault:
+// bare Ctrl+Alt is unused by the browser page and by the game keymap.
+// Unlike a plain Esc release this does NOT open the menu: the intent is
+// "give me the cursor back", so the pointerlockchange guard below
+// suppresses the release-as-Esc for this source only. The game view
+// re-locks on the next canvas click (retry chain handles the browser's
+// post-release penalty window).
+let ctrlAltReleaseAt = -1e9;
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey && e.altKey && document.pointerLockElement) {
+    ctrlAltReleaseAt = performance.now();
+    document.exitPointerLock();
+  }
+});
 document.addEventListener('pointerlockchange', () => {
   const now = performance.now();
   if (document.pointerLockElement === canvas) { lockAcquireAt = now; return; }
   if (now - lockAcquireAt < 1000) return;              // acquire-side churn
+  if (now - ctrlAltReleaseAt < 500) return;            // Ctrl+Alt = cursor-only release, no Esc/menu
   if (typeof gamestate === 'undefined') return;
   if (now - lastFKeyAt < 250 && (gamestate === 'level' || gamestate === 'intermission' || gamestate === 'finale')) {
     // Deferred re-grab: if this release was actually an F-key that opened a
