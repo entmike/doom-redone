@@ -142,6 +142,35 @@ ck(M.tid >= 0 && M.a.every(function(p, i) { return p === M.b[i]; }),
   'MIP drawer at lod 0 === vanilla drawer (column identity, tex ' + M.tid + ')');
 ck(M.lv >= 1, 'chain has levels for the tested texture (' + M.lv + ')');
 
+// --- 5b2. MIP robustness (user-reported: black walls after level loads) —
+// loadMap() nulls the caches via R_InitData per transition; mode 1 must
+// rebuild synchronously and NEVER skip a column (holes = black walls).
+const RB = JSON.parse(S(`(function(){
+  setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
+  var tid = -1;
+  for (var t = 0; t < numtextures; t++) if (texturestride[t] >= 16) { tid = t; break; }
+  dc_x = 5; dc_yl = 10; dc_yh = 13; dc_iscale = 0;
+  dc_source = texturepix[tid]; dc_srcoff = 0; dc_texid = tid;
+  dc_colormap = 16 << 8; dc_translation = null;
+  dc_texturemid = 8 << 16;                       // iscale 0 => v = 8 every pixel
+  function grab(){ var a = []; for (var i = 0; i < 4; i++) a.push(viewbuffer[ylookup[10+i] + columnofs[5]] >>> 0); return a; }
+  R_DrawColumn(); var vanilla = grab();
+  texMips = null;                                 // simulate mid-mode loadMap nulling
+  R_DrawColumnMip(); var healed = grab();         // must self-heal to identical pixels
+  var rebuilt = !!(texMips && texMips.length === numtextures);
+  dc_texid = -1;                                  // unknown-texid path: vanilla fallback
+  R_DrawColumnMip(); var fallback = grab();
+  dc_texid = tid;
+  var initRebuild = (function(){ texMips = null; R_InitData();
+    var y = !!(texMips && texMips.length === numtextures && flatMips); setTexScale(0); return y; })();
+  return JSON.stringify({ vanilla: vanilla, healed: healed, fallback: fallback,
+    rebuilt: rebuilt, initRebuild: initRebuild });
+})()`));
+ck(RB.rebuilt === true, 'null cache self-heals inside the MIP drawer (drawn, not skipped)');
+ck(RB.healed.every((p, i) => p === RB.vanilla[i]), 'self-healed MIP column === vanilla (no holes)');
+ck(RB.fallback.every((p, i) => p === RB.vanilla[i]), 'dc_texid=-1 falls back to the vanilla column (never skips)');
+ck(RB.initRebuild === true, 'R_InitData rebuilds wall+flat chains synchronously under mode 1 (loadMap transition: zero black frames)');
+
 // --- 5c. SPAN drawers (floors/ceilings): flatHalf unit, bilinear hand-check,
 // MIP lod-0 identity vs vanilla R_DrawSpan — all with non-zero cm (table 16).
 const FH = S(`(function(){

@@ -73,34 +73,46 @@ function ok(name, cond, extra) {
   await call('Page.navigate', { url: URL0 + Date.now() });
   ok('page boots to a live level (?res=2&tex=0)', await ready());
 
+  // FREEZE FIRST: pause immediately after ready — zero tick window before
+  // the baseline. (An earlier ordering normalized/unpaused ~800ms before
+  // pausing; imp rush + animation translations then froze wherever poll
+  // jitter landed, making cross-run numbers bimodal and letting the
+  // mid-probe R_InitData stress see different scene states per run.)
+  await ev(`window.__togglePause(); G.paused`);
+  ok('pause seam active', (await ev(`G.paused`)) === true);
+
   // HERMETIC GEOMETRY + MODE: clear persisted keys, force fullscreen 2x,
-  // explicit original mode, horizon centered.
+  // explicit original mode, horizon centered, free-look state zeroed exactly
+  // like loadMap (viewpitch/pitchSway/pitchRowsApplied) so the frozen frame
+  // is a pure function of the map, not of pre-pause easing history.
   await ev(`(function(){
     try {
       localStorage.removeItem('doom-redone:renderScale');
       localStorage.removeItem('doom-redone:texScale');
       localStorage.removeItem('\\u2693DOOM\\u2693');
     } catch (e) {}
+    viewpitch = 0; pitchSway = 0; pitchRowsApplied = null;
     if (window.applyResolution) applyResolution(2);
     R_SetViewSize(10, 0); R_ExecuteSetViewSize();
     if (window.applyTexScale) applyTexScale(0);
     R_SetViewPitch(0); pitchSway = 0;
     return 'ok';
   })()`);
-  await sleep(400);
+  await sleep(800);
   const st0 = JSON.parse(await ev(`JSON.stringify({m: TEX_SCALE_MODE, rs: RENDER_SCALE,
     wall: wallcolfunc === R_DrawColumn, sel: (document.getElementById('ch-texscale')||{}).value})`));
   ok('baseline: mode original, 2x raster, dropdown synced', st0.m === 0 && st0.rs === 2 && st0.wall === true && String(st0.sel) === '0', st0);
 
-  // freeze a deterministic frame (render keeps running; ticks frozen)
-  await ev(`window.__togglePause(); G.paused`); await sleep(400);
-  ok('pause seam active', (await ev(`G.paused`)) === true);
+  // freeze happened right after ready() — see FREEZE FIRST above; nothing
+  // to toggle here (a second __togglePause would UNPAUSE the scene).
+  await sleep(200);
 
-  // capture ORIGINAL frame — with a STATIC-FRAME GATE: two captures 250ms
+  // capture ORIGINAL frame — with a STATIC-FRAME GATE: two captures 300ms
   // apart must be identical, otherwise the scene isn't frozen and every
-  // diff number below would be a lie.
+  // diff number below would be a lie. (Freeze-first ordering above makes
+  // this deterministic; the gate is the belt-and-suspenders check.)
   await ev(`window.__texA = Uint32Array.from(viewbuffer); 'a'`);
-  await sleep(250);
+  await sleep(300);
   const staticOK = await ev(`(function(){
     var B = viewbuffer, A = window.__texA, n = Math.min(A.length, B.length), d = 0;
     for (var i = 0; i < n; i++) if (A[i] !== B[i]) d++;
@@ -157,6 +169,22 @@ function ok(name, cond, extra) {
   ok(`mipmap wall band filtered (${diff1.wall} px changed)`, diff1.wall > 500, diff1);
   ok(`mipmap span bands respond (ceilings+floors: ${diff1.span} px changed)`, diff1.span > 20, diff1);
   await shot('mipmap');
+
+  // LEVEL-LOAD STRESS (user report: black walls after transitions): save the
+  // mode-1 frame, force the loadMap nulling path (bare R_InitData under mode
+  // 1 — what every warp/next-level runs), render a frame, and the view must
+  // be BYTE-IDENTICAL: no black window, chains rebuilt synchronously.
+  await ev(`window.__texMip = Uint32Array.from(viewbuffer); 'save'`);
+  await ev(`R_InitData(); TEX_SCALE_MODE`); await sleep(500);
+  const TR = JSON.parse(await ev(`(function(){
+    var A = window.__texMip, B = viewbuffer, n = Math.min(A.length, B.length), d = 0;
+    for (var i = 0; i < n; i++) if (A[i] !== B[i]) d++;
+    return JSON.stringify({ d: d, mode: TEX_SCALE_MODE,
+      chain: !!(texMips && texMips.length === numtextures),
+      flats: !!(flatMips && flatMips.length === numflats) });
+  })()`));
+  ok(`level-load stress: R_InitData under mode 1 keeps the frame byte-identical (${TR.d} px differ = 0)`, TR.d === 0, TR);
+  ok('chains rebuilt synchronously by R_InitData (no black window)', TR.chain && TR.flats && TR.mode === 1, TR);
 
   // ROUND-TRIP IDENTITY: mode 0 after 1+2 must restore the baseline frame
   // BYTE-IDENTICALLY — filtering is a pure function of mode; no state leaks.
