@@ -321,6 +321,13 @@ function R_InitData() {
     texturewidth[texturenames.length] = 128;
     textureheight[texturenames.length] = 128 << FRACBITS;
     texturewidthmask[texturenames.length] = 127;
+    // DEVIATION (texture-scaling): rebuild the LOD chains SYNCHRONOUSLY here —
+    // loadMap() nulls the caches at the top of every level load (new game,
+    // warp, next-level, demo start) and R_ExecuteSetViewSize does not rerun
+    // on map transitions; without this, mode 1 rendered null chains for a
+    // frame (skipped columns = BLACK walls — user-reported). Tail placement
+    // guarantees all texturepix/flatpix blobs are in place first.
+    if (TEX_SCALE_MODE === 1) texBuildMips();
 }
 
 // texturetranslation with the -1 -> black-stand-in clamp; the translation
@@ -1712,9 +1719,17 @@ function texBuildMips() {
 function R_DrawColumnMip() {
     var count = dc_yh - dc_yl;
     if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
-    if (TEX_SCALE_MODE !== 1 || !texMips) return;          // dispatch guard
-    var levels = texMips[dc_texid], strides = texMipStrides[dc_texid];
-    if (!levels) return;                                    // unknown tex: skip (defensive)
+    if (TEX_SCALE_MODE !== 1) return;                       // dispatch guard
+    // SELF-HEAL: loadMap/R_InitData null the caches per level load; the
+    // tail rebuild in R_InitData covers transitions synchronously, this
+    // covers any other nulling path (and boots before first dispatch).
+    if (!texMips) texBuildMips();
+    var levels = dc_texid >= 0 ? texMips[dc_texid] : null;
+    var strides = dc_texid >= 0 ? texMipStrides[dc_texid] : null;
+    // NEVER SKIP: unknown/-1/placeholder texid (unresolved names clamp to
+    // texturenames.length, outside the chain) draws the VANILLA column —
+    // skipping left black holes in the viewbuffer fill (user-reported).
+    if (!levels) { R_DrawColumn(); return; }
     var s0 = texturestride[dc_texid];
     var step = dc_iscale < 0 ? -dc_iscale : dc_iscale;
     var lod = 0;
