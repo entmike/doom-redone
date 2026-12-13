@@ -87,7 +87,8 @@ function tic(ctx, run, withMonsters) {
     G.G_Ticker(c);
     var post = {x:mo.x, y:mo.y, a:mo.angle>>>0, h:mo.health};
     var out = {c:c, pre:pre, post:post, lt:G.leveltime, gt:G.gametic,
-               kd:pl.killcount, ammo:pl.ammo[1], pw: pl.psprites[0].state ? pl.psprites[0].state.num : -1,
+               kd:pl.killcount, amm:pl.ammo.join(','), wp:pl.readyweapon, sh:pl.ammo[2],
+               pw: pl.psprites[0].state ? pl.psprites[0].state.num : -1,
                my: globalThis.__myImp ? globalThis.__myImp.health : null};
     ${withMonsters ? `out.m = G.liveThinkers().filter(function(t){return t.type===11;}).map(function(t){return [t.x,t.y,t.health,t.state?t.state.num:-1];});` : ''}
     return JSON.stringify(out);
@@ -142,7 +143,9 @@ function impSpawn(run) {
          globalThis.__reader = null;`);
     run(`MEN.G_DoPlayDemo('${demoName}')`);
     if (!run(`globalThis.__reader !== null`)) throw new Error('G_DoPlayDemo did not arm the reader (version rejected?)');
-    impSpawn(run);
+    if (!flags.file) impSpawn(run);   // synthetic punching_bag only — NEVER spawn into a real
+                                      // recording: an extra thinker shifts P_Random consumption
+                                      // and every later damage/pain roll would desync from the demo
     const snaps = [];
     let p = 13, mismatch = 0;
     for (let t = 0; t < ntics; t++) {
@@ -157,7 +160,7 @@ function impSpawn(run) {
       if (trace && t >= flags.from && t <= flags.to) {
         const line = `t=${t} p=${p} cmd=(${s.c.forwardmove},${s.c.sidemove},${s.c.angleturn},${s.c.buttons}) ` +
           `pos=(${s.pre.x >> 16},${s.pre.y >> 16}) ang=${(s.post.a * 360 / 4294967296).toFixed(1)} ` +
-          `hp=${s.pre.h} kd=${s.kd} ammo=${s.ammo} pw=${s.pw} gt=${s.gt} lt=${s.lt} ` +
+          `hp=${s.pre.h} kd=${s.kd} amm=${s.amm} wp=${s.wp} pw=${s.pw} gt=${s.gt} lt=${s.lt} ` +
           `imps=${JSON.stringify(s.m)}`;
         console.log(trace ? line : `  ${line}`);
       }
