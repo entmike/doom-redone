@@ -2219,7 +2219,15 @@
     var mobj = {
       x: x, y: y, z: z, momx: 0, momy: 0, momz: 0, angle: 0,
       radius: info.radius, height: info.height, flags: info.flags,
-      health: info.spawnhealth, reactiontime: 0, threshold: 0, movedir: 8,
+      // TREE FIDELITY (p_mobj.c): P_SpawnMobj never assigns movedir — the
+      // zero-initialized mobj leaves it DI_EAST(0); oracle M-trace shows
+      // movedir=0 for every monster at tic 0. movedir:8 (DI_NODIR) here
+      // skipped NCD's "keep old direction" escape branch (p_enemy.c:441
+      // olddir != DI_NODIR): DEMO3 tic 1372/1374 the two imps near
+      // (-912,-2544) picked SW/S chase dirs while the identical draw
+      // values produced NW in the tree. Dormant in DEMO1/2 (corridor
+      // fights: direct route succeeds before olddir is consulted).
+      health: info.spawnhealth, reactiontime: 0, threshold: 0, movedir: 0,
       target: null, tracer: null, src: null, floorz: 0, ceilingz: 0,
       lastlook: 0, damagecount: 0, movecount: 0, refire: 0,
       type: type, info: info, player: null, spawnpoint: null,
@@ -2822,42 +2830,58 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
   }
   // P_ChangeSector (p_map.c:1320)
   var crushchange = false;
+  // PIT_ChangeSector — gospel p_map.c:1364-1420 (tree-verified 2026-12-13).
+  // Corpses caught by a moving sector crunch to S_GIBS (non-solid, flattened);
+  // dropped items are removed; ONLY shootable things that don't fit set nofit,
+  // and P_ChangeSector returns nofit — movers revert the height change on it
+  // (p_floor.c:72-101). PIT always returns true ("keep checking (crush other
+  // things)"). Previous port version deviated: no corpse/dropped/shootable
+  // branches, NOCLIP early-out, inverted veto wiring (returned false on any
+  // clip → mover reverted where the tree continues), blood-before-damage RNG
+  // order, hardcoded blood z. DEMO1 tic 1910: tree gibbed one zombie corpse
+  // (st 202→895) while the port left it XDIE9 — fixed by this rewrite.
+  var nofit = false;                                       // p_map.c:1358 global
   function PIT_ChangeSector(thing) {
-    if (thing.flags & MF_NOCLIP) return true;
-    if (!P_ThingHeightClip(thing)) {
-      if (crushchange && !(G.leveltime & 3)) {
-        if (!(thing.flags & MF_NOBLOOD)) {
-          var mo = P_SpawnMobj(thing.x, thing.y, thing.z + 24 * FU, MT_BLOOD);
-          mo.momx = (P_Random() - P_Random()) << 12;
-          mo.momy = (P_Random() - P_Random()) << 12;
-          mo.flags &= ~MF_NOBLOCKMAP;                      // C leaves NOBLOCKMAP; keep C: revert
-          mo.flags |= MF_NOBLOCKMAP;
-        }
-        if (!thing.player) P_DamageMobj(thing, null, null, 10);
-        else {
-          // player crush: damage (players take 10/4tics via same path)
-          P_DamageMobj(thing, null, null, 10);
-        }
-      }
-      return false;
+    if (P_ThingHeightClip(thing)) return true;             // keep checking
+    // crunch bodies to giblets
+    if (thing.health <= 0) {
+      P_SetMobjState(thing, statenames.S_GIBS);
+      thing.flags &= ~MF_SOLID;
+      thing.height = 0;
+      thing.radius = 0;
+      return true;
     }
-    return true;
+    // crunch dropped items
+    if (thing.flags & MF_DROPPED) {
+      P_RemoveMobj(thing);
+      return true;
+    }
+    if (!(thing.flags & MF_SHOOTABLE)) return true;        // assume it is bloody gibs or something
+    nofit = true;
+    if (crushchange && !(G.leveltime & 3)) {
+      // ⚠ damage BEFORE blood: a crush kill consumes P_Random()&3 inside
+      // P_KillMobj before the 4 blood-momentum draws (tree order, p_map.c:1404).
+      P_DamageMobj(thing, null, null, 10);
+      // spray blood in a random direction
+      var mo = P_SpawnMobj(thing.x, thing.y, thing.z + (thing.height >> 1), MT_BLOOD);
+      mo.momx = (P_Random() - P_Random()) << 12;
+      mo.momy = (P_Random() - P_Random()) << 12;
+    }
+    return true;                                           // keep checking (crush other things)
   }
   function P_ChangeSector(sector, crush) {
+    nofit = false;
     crushchange = crush;
     // blockbox is m_bbox.h order [BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT]
-    // (engine.js:48). Vanilla returns !P_BoxIterator (p_spec.c:1218): true
-    // ONLY when some thing vetoes the move. The old form started res=true and
-    // scanned bb in [LEFT,RIGHT,TOP,BOTTOM] order — zero-iteration y loop on
-    // most sectors, and inverted polarity anyway, so every floor mover
-    // (T_MovePlane floor branch) was reverted on its first tic.
+    // (engine.js:48). Returns nofit (p_map.c:1444): TRUE only when a shootable
+    // thing didn't fit; p_floor.c movers then revert + re-run. The old port
+    // derivation (res from callback false-returns) inverted that polarity.
     var bb = sector.blockbox;
-    var res = false;
-    if (!bb) return false;
+    if (!bb) return nofit;
     for (var y = bb[1]; y <= bb[0]; y++)        // BOTTOM..TOP
       for (var x = bb[2]; x <= bb[3]; x++)      // LEFT..RIGHT
-        if (!P_BlockThingsIterator(x, y, PIT_ChangeSector)) res = true;
-    return res;
+        P_BlockThingsIterator(x, y, PIT_ChangeSector);
+    return nofit;
   }
   G.P_ChangeSector = P_ChangeSector;
 
@@ -4000,16 +4024,17 @@ G.P_ZMovement = P_ZMovement;                           // exported for tests (ac
       if (!okp) return;
     }
     switch (line.special) {
-      // DEVIATION (dev-map only, NOT gospel): p_spec.c P_ShootSpecialLine has
-      // only cases 24/46/47. Special 2 is gospel W1 CROSS (P_CrossSpecialLine
-      // case 2), not a shoot response; map01.json's packer put it on a
-      // shootable one-sided switch, so the dev map needs this arm. Real WAD
-      // lines with special 2 get an extra shoot response vs vanilla.
-      case 2:
-        EV_DoDoor(line, open);
-        P_ChangeSwitchTexture(line, 0);
-        line.special = 0;                                  // W1 = once
-        break;
+      // Gospel p_spec.c:969-1010: ONLY cases 24/46/47 — no case 2. A dev-map
+      // "case 2" shoot arm lived here (special 2 is gospel W1 CROSS via
+      // P_CrossSpecialLine, p_spec.c:553, not a shoot response); it made
+      // real-WAD special-2 lines open when SHOT and desynced demo replays:
+      // DEMO2 (E1M3) pellets at tics 2403-2406 hit the tag-11 door lines
+      // 733-735 (sp=2), opened door group 11 at tic 2405 vs the recording's
+      // USE at 2440 (tree DTIC btn=02@2440), raising sector 30's ceiling
+      // 35 tics early → imp sight at 2435 flipped (ch30 156 > eye 138) →
+      // imp woke 50 tics early → position/hp diverged from tic 2501.
+      // Dev maps wanting shoot-open doors must use gospel special 46
+      // (OPEN DOOR impact), not 2.
       case 24:                                            // RAISE FLOOR
         EV_DoFloor(line, raiseFloor);
         P_ChangeSwitchTexture(line, 0);
