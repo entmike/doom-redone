@@ -137,6 +137,37 @@ function initResolution() {
   applyResolution(s);
 }
 
+// DEVIATION (texture-scaling experimental): wall-texture filtering mode.
+// Mirrors applyResolution's chain minus the realloc (mode needs no new
+// buffers — R_ExecuteSetViewSize re-dispatches wallcolfunc only).
+// 0 = original (byte-identical default), 1 = mipmap (on-demand RGB box
+// averaging), 2 = smooth (bilinear).
+function applyTexScale(m) {
+  m = (+m || 0); if (m !== 1 && m !== 2) m = 0;
+  if (!setTexScale(m)) {                  // unchanged/invalid: still sync UI
+    const el0 = document.getElementById('ch-texscale');
+    if (el0) el0.value = String(TEX_SCALE_MODE);
+    return;
+  }
+  R_SetViewSize(MEN.screenblocks, MEN.detailLevel);
+  R_ExecuteSetViewSize();
+  try { localStorage.setItem('doom-redone:texScale', String(TEX_SCALE_MODE)); }
+  catch (e) { /* private mode */ }
+  const el = document.getElementById('ch-texscale');
+  if (el) el.value = String(TEX_SCALE_MODE);
+}
+window.applyTexScale = applyTexScale;
+// Boot default: ?tex= beats localStorage beats original.
+function initTexScale() {
+  let m = 0;
+  try {
+    const qs = new URLSearchParams(location.search).get('tex');
+    const saved = localStorage.getItem('doom-redone:texScale');
+    m = +(qs || saved || 0);
+  } catch (e) { m = 0; }
+  applyTexScale(m);
+}
+
 // ---- framebuffer: engine draws into Uint32Array(320*200) 'viewbuffer';
 // blit the full 320x200 (view is inset by viewwindowx/y by the renderer).
 function blit() {
@@ -957,6 +988,12 @@ function fallbackCopy(text, done) {
   if (chRes) {
     chRes.addEventListener('change', () => applyResolution(+chRes.value));
   }
+  // --- texture-scaling dropdown (DEVIATION: texture-scaling experiment) ----
+  // Wall-texture filtering; 0 = original (default, byte-identical).
+  const chTex = $('ch-texscale');
+  if (chTex) {
+    chTex.addEventListener('change', () => applyTexScale(+chTex.value));
+  }
   const wadList = $('ch-wadlist');
   window.wadListReady = (async () => {
     let names = null;
@@ -1333,6 +1370,7 @@ async function bootTitle() {
   MEN.Init(menuHooks());
   applySavedSettings();                // M_LoadDefaults (localStorage)
   initResolution();                    // HIGH-RES: ?res= / saved render scale
+  initTexScale();                      // DEVIATION (texture-scaling): ?tex= / saved mode
   MEN.StartTitle();                    // D_StartTitle: title loop starts next tic
   gamestate = 'title';
   if (mapNameEl) mapNameEl.textContent = '\u00b7 title';
@@ -1391,6 +1429,7 @@ async function boot() {
   MEN.Init(menuHooks());         // Esc / F1-F10 open the menu even here
   applySavedSettings();          // M_LoadDefaults (localStorage)
   initResolution();              // HIGH-RES: ?res= / saved render scale
+  initTexScale();                // DEVIATION (texture-scaling): ?tex= / saved mode
   G.G_InitNew(2, mapEp, mapNum); // sk_medium
   usergame = true;               // G_InitNew: usergame = true
   HUD.ST_init(player);           // st_stuff.c ST_start: fresh face/key/arms widgets

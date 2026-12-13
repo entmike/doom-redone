@@ -119,6 +119,11 @@
           <option value="3">960x600 (3x)</option>
           <option value="4">1280x800 (4x)</option>
         </select>
+        <select id="ch-texscale" title="DEVIATION (texture-scaling experiment): wall-texture filtering — Original = vanilla nearest-texel (default, byte-identical); Mipmap = on-demand RGB area averaging (kills distant shimmer; lighting stays exact); Smooth = bilinear magnification filter (softens texel blocks at high res). Masked textures, sprites, sky and flats stay Original in v1.">
+          <option value="0">tex: original</option>
+          <option value="1">tex: mipmap</option>
+          <option value="2">tex: smooth</option>
+        </select>
         <input type="file" id="ch-wadfile" accept=".wad" style="display:none">
         <button id="ch-loadwad" title="hot-load a binary WAD (textures, sprites, maps) in place">LOAD WAD</button>
         <select id="ch-wadlist" title="hot-load a WAD from the server's /wads folder">

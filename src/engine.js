@@ -1027,6 +1027,27 @@ function P_CheckSight(t1, t2) {
 // pick up the new arrays automatically.
 var RENDER_SCALE = 1;
 var RW = 320, RH = 200, RK = 256;   // physical width / height / row capacity
+// DEVIATION (texture-scaling experimental): texture sampling mode for
+// SOLID WALL columns (mid/top/bottom segments). 0 = ORIGINAL — vanilla
+// nearest-texel through the colormap LUT, byte-identical default;
+// 1 = MIPMAP — on-demand RGB area averaging (2x2/4x4 boxes by texels-per-
+// pixel, every footprint texel through PIX_LUT[cm+idx] then RGB-averaged —
+// colorimetrically correct; kills distant wall/floor minification shimmer;
+// vanilla when magnifying or beyond 8 texels/px);
+// 2 = SMOOTH — v-axis linear magnification filter (2-tap RGB blend AFTER
+// the LUT, so colormaps/lighting stay exact; u is constant within a screen
+// column, so no horizontal term is needed). Masked/post columns,
+// sprites, sky and flats stay ORIGINAL in v1: posts hold 255-hole
+// sentinels normalized to index 0, so v-blending across post gaps would
+// bleed black into sprite edges. Browser-local render state like viewpitch:
+// never enters ticcmds, demos, RNG or saves.
+var TEX_SCALE_MODE = 0;
+function setTexScale(m) {
+    m = m | 0;
+    if ((m !== 0 && m !== 1 && m !== 2) || m === TEX_SCALE_MODE) return false;
+    TEX_SCALE_MODE = m;
+    return true;
+}
 var renderSizeDirty = true, appliedScale = 0;
 function setRenderScale(s) {
     s = Math.max(1, Math.min(4, Math.round(+s || 1)));
@@ -1188,9 +1209,19 @@ function R_ExecuteSetViewSize() {
     pitchRowsApplied = null;
     projection = centerxfrac;
     colfunc = basecolfunc = detailshift ? R_DrawColumnLow : R_DrawColumn;
+    // DEVIATION (texture-scaling): the WALL-segment drawer is mode-aware.
+    // colfunc/basecolfunc stay the vanilla selector — R_DrawMaskedColumn,
+    // sprites and every other consumer must sample UNFILTERED.
+    wallcolfunc = detailshift ? R_DrawColumnLow
+        : (TEX_SCALE_MODE === 2 ? R_DrawColumnSmooth
+        : (TEX_SCALE_MODE === 1 ? R_DrawColumnMip : R_DrawColumn));
     fuzzcolfunc = R_DrawFuzzColumn;    // 1.10: NO fuzz-low variant
     transcolfunc = R_DrawTranslatedColumn;
-    spanfunc = detailshift ? R_DrawSpanLow : R_DrawSpan;
+    // DEVIATION (texture-scaling): the FLAT drawer (floors/ceilings) is
+    // mode-aware too; R_DrawSpanLow (low-detail double-res) stays vanilla.
+    spanfunc = detailshift ? R_DrawSpanLow
+        : (TEX_SCALE_MODE === 2 ? R_DrawSpanSmooth
+        : (TEX_SCALE_MODE === 1 ? R_DrawSpanMip : R_DrawSpan));
     R_InitBuffer(scaledviewwidth, viewheight);
     R_InitTextureMapping();
     pspritescale = FRACUNIT * viewwidth / SCREENWIDTH | 0;
@@ -1501,9 +1532,11 @@ function R_SetupFrame(player) {
 // ===========================================================================
 var dc_x = 0, dc_yl = 0, dc_yh = 0;
 var dc_iscale = 0, dc_texturemid = 0, dc_colormap = 0;
-var dc_source = null, dc_srcoff = 0, dc_translation = null;
+var dc_source = null, dc_srcoff = 0, dc_translation = null, dc_texid = -1;
+var dc_fu = 0, dc_srcoff2 = 0;    // DEVIATION (texture-scaling): u 16.16 fraction + NEXT texture column (bilinear Smooth)
 var ds_y = 0, ds_x1 = 0, ds_x2 = 0, ds_colormap = 0;
 var ds_xfrac = 0, ds_yfrac = 0, ds_xstep = 0, ds_ystep = 0, ds_source = null;
+var wallcolfunc = null;    // DEVIATION (texture-scaling): mode-aware WALL drawer
 var colfunc = null, basecolfunc = null, fuzzcolfunc = null,
     transcolfunc = null, spanfunc = null;
 
@@ -1549,6 +1582,120 @@ function R_DrawColumnLow() {
         viewbuffer[dest2] = px; viewbuffer[dest] = px;
         dest += RW; dest2 += RW;
         frac = (frac + fracstep) | 0;
+    } while (count--);
+}
+// DEVIATION (texture-scaling): SMOOTH wall-column drawer — v-axis linear
+// magnification filter. The texture u coordinate is constant within a
+// screen column, so the only blend needed per pixel is v/v+1 (2 LUT taps).
+// Blending happens in RGB AFTER PIX_LUT[(cm+idx)] so colormap/lighting stay
+// exact; weights are the 16.16 fraction of frac, rounded to nearest. Pixels
+// with w==0 are IDENTICAL to R_DrawColumn (texel-aligned columns untouched).
+// The v+1 neighbor uses the same &127 wrap quirk as the vanilla drawer, so
+// block-boundary behavior matches bug-for-bug. Only solid wall segments
+// route here (wallcolfunc dispatch); sky/sprites/masked walls never do.
+// Bilinear RGB blend of two already-LUT'd colors with a 16.16 weight,
+// rounded to nearest (floor(x*w/65536 + 1/2) — exact for negatives too).
+// Blending happens AFTER PIX_LUT[cm+idx] so colormap/lighting stay exact;
+// w==0 short-circuits to the exact tap (texel-aligned pixels stay vanilla).
+function texLerp(c0, c1, w) {
+    if (w === 0) return c0;
+    // PIX_LUT is 0xFFbbggrr little-endian RGBA (R bits 0-7, B bits 16-23;
+    // engine.js:392-395). Channels blend independently.
+    var b0 = (c0 >> 16) & 0xff, g0 = (c0 >> 8) & 0xff, r0 = c0 & 0xff;
+    var b1 = (c1 >> 16) & 0xff, g1 = (c1 >> 8) & 0xff, r1 = c1 & 0xff;
+    return 0xff000000
+        | (((b0 + (((b1 - b0) * w + 0x8000) >> 16)) & 0xff) << 16)
+        | (((g0 + (((g1 - g0) * w + 0x8000) >> 16)) & 0xff) << 8)
+        |  ((r0 + (((r1 - r0) * w + 0x8000) >> 16)) & 0xff);
+}
+function R_DrawColumnSmooth() {
+    var count = dc_yh - dc_yl;
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
+    var dest = ylookup[dc_yl] + columnofs[dc_x];
+    var fracstep = dc_iscale;
+    var frac = (dc_texturemid + (dc_yl - centery) * fracstep) | 0;
+    var src = dc_source, off = dc_srcoff, off2 = dc_srcoff2;
+    var fu = dc_fu, cm = dc_colormap;
+    do {
+        var v = (frac >> FRACBITS) & 127;
+        var v1 = (v + 1) & 127;            // same &127 wrap quirk as vanilla
+        var w = frac & (FRACUNIT - 1);
+        var c00 = PIX_LUT[cm + (src[off + v] & 0xff)];
+        var c01 = PIX_LUT[cm + (src[off2 + v] & 0xff)];
+        var c10 = PIX_LUT[cm + (src[off + v1] & 0xff)];
+        var c11 = PIX_LUT[cm + (src[off2 + v1] & 0xff)];
+        viewbuffer[dest] = texLerp(texLerp(c00, c01, fu), texLerp(c10, c11, fu), w);
+        dest += RW;
+        frac = (frac + fracstep) | 0;
+    } while (count--);
+}
+// --- DEVIATION (texture-scaling): MIPMAP mode (TEX_SCALE_MODE === 1) -------
+// On-demand RGB AREA AVERAGING for solid walls (and, in R_DrawSpanMip,
+// floors/ceilings). Design history: the first implementation prebuilt
+// index-averaged mip chains — colorimetrically WRONG under DOOM's
+// nonlinear colormap LUT. Measured at lod 1 / texid 15 / table 3:
+// LUT(avged idx) = [139,115,91] vs avg(LUT(idx..)) = [105,84,64]:
+// +42% brighter, with brown->gray hue flips on high-contrast texels
+// (user report: "bright wrong colors where it should just be darker").
+// Filtering AFTER the LUT — every footprint texel through PIX_LUT[cm+idx],
+// then averaged in RGB — is the colorimetrically correct area filter,
+// needs no chain, no build step, no cache (the whole null-cache
+// black-wall bug class is gone with the machinery).
+// Depth policy per column/span, step = texels per screen pixel (16.16):
+//   step < 2F       -> vanilla (magnification / 1:1 — nothing to filter)
+//   2F <= step < 4F -> 2x2 box (4 LUT taps)
+//   4F <= step < 8F -> 4x4 box (16 LUT taps)
+//   step >= 8F      -> vanilla (a 64-tap box on tiny far slivers costs
+//                      more than the shimmer it removes; grazing-horizon
+//                      spans land here — the old single-LOD chain drove
+//                      those to stride-1 solid-color bands: "bright
+//                      blue-cyan floor")
+// u wraps at texturewidth (R_GetColumn pre-wrapped col0), v at
+// texturestride, both negative-safe. dc_texid < 0 (placeholder/unknown
+// name) draws the VANILLA column — NEVER skip (holes = black walls).
+// DEVIATION (texture-scaling): MIPMAP wall-column drawer — on-demand 2x2 /
+// 4x4 RGB box average of the texture footprint (see the mode header above
+// for the depth policy and why index-averaged chains were removed).
+// Per column: hoisted wrapped column bases (u is constant within a screen
+// column); per pixel: v0 from frac with negative-safe wrap at texturestride,
+// wid×wid LUT taps summed, rounded average packed like PIX_LUT output.
+function R_DrawColumnMip() {
+    var count = dc_yh - dc_yl;
+    if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
+    if (TEX_SCALE_MODE !== 1) return;                       // dispatch guard
+    var step = dc_iscale < 0 ? -dc_iscale : dc_iscale;
+    if (dc_texid < 0 || step < (FRACUNIT << 1) || step >= (FRACUNIT << 3)) {
+        R_DrawColumn(); return;           // pass bands / unknown texid: vanilla, never skip
+    }
+    var wid = step < (FRACUNIT << 2) ? 2 : 4;
+    var src = dc_source, cm = dc_colormap;
+    var w = texturewidth[dc_texid], rows = texturestride[dc_texid];
+    var col0 = ((dc_srcoff / rows) | 0);
+    var c0b = 0, c1b = 0, c2b = 0, c3b = 0, ck;
+    ck = col0;         while (ck >= w) ck -= w; c0b = ck * rows;
+    if (wid > 1) { ck = col0 + 1; while (ck >= w) ck -= w; c1b = ck * rows; }
+    if (wid > 2) { ck = col0 + 2; while (ck >= w) ck -= w; c2b = ck * rows; }
+    if (wid > 3) { ck = col0 + 3; while (ck >= w) ck -= w; c3b = ck * rows; }
+    var n2 = wid * wid, half = n2 >> 1, sh = (n2 === 4) ? 2 : 4;
+    var dest = ylookup[dc_yl] + columnofs[dc_x];
+    var frac = (dc_texturemid + (dc_yl - centery) * dc_iscale) | 0;
+    do {
+        var v0 = (frac >> FRACBITS) % rows;
+        if (v0 < 0) v0 += rows;                    // negative-safe wrap
+        var rS = 0, gS = 0, bS = 0, c, vr;
+        for (var dr = 0; dr < wid; dr++) {
+            vr = v0 + dr; if (vr >= rows) vr -= rows;
+            c = PIX_LUT[cm + (src[c0b + vr] & 0xff)]; rS += c & 0xff; gS += (c >> 8) & 0xff; bS += (c >> 16) & 0xff;
+            if (wid > 1) { c = PIX_LUT[cm + (src[c1b + vr] & 0xff)]; rS += c & 0xff; gS += (c >> 8) & 0xff; bS += (c >> 16) & 0xff; }
+            if (wid > 2) { c = PIX_LUT[cm + (src[c2b + vr] & 0xff)]; rS += c & 0xff; gS += (c >> 8) & 0xff; bS += (c >> 16) & 0xff; }
+            if (wid > 3) { c = PIX_LUT[cm + (src[c3b + vr] & 0xff)]; rS += c & 0xff; gS += (c >> 8) & 0xff; bS += (c >> 16) & 0xff; }
+        }
+        viewbuffer[dest] = 0xff000000
+            | ((((bS + half) >> sh) & 0xff) << 16)
+            | ((((gS + half) >> sh) & 0xff) << 8)
+            |  (((rS + half) >> sh) & 0xff);
+        dest += RW;
+        frac = (frac + dc_iscale) | 0;
     } while (count--);
 }
 
@@ -1705,6 +1852,67 @@ function R_DrawSpanLow() {
         viewbuffer[dest++] = px; viewbuffer[dest++] = px;
         xfrac = (xfrac + ds_xstep) | 0;
         yfrac = (yfrac + ds_ystep) | 0;
+    } while (count--);
+}
+// DEVIATION (texture-scaling): mode-aware FLAT drawers (floors/ceilings).
+// Vanilla R_DrawSpan: 64x64 row-major flat, spot = ((yfrac>>10)&(63*64)) +
+// ((xfrac>>16)&63) — equivalent to ytexel*64 + xtexel. Smooth = bilinear
+// 4-tap with per-pixel (fu, fv), RGB blended AFTER the colormap LUT
+// (lighting stays exact); Mip = on-demand 2x2/4x4 RGB box per SPAN (same
+// area averaging as the wall drawers; max-axis step picks depth; >= 8F ->
+// vanilla — grazing horizon rows must NEVER become solid stride-1 bands).
+// Both keep the vanilla PIX_LUT[cm + idx] pixel form EXACTLY — no drift.
+function R_DrawSpanSmooth() {
+    var xfrac = ds_xfrac, yfrac = ds_yfrac;
+    var dest = ylookup[ds_y] + columnofs[ds_x1];
+    var count = ds_x2 - ds_x1;
+    if (count < 0 || count >= 2 * RW) return;  // JS guard vs C UB
+    var cm = ds_colormap, src = ds_source;
+    var xstep = ds_xstep, ystep = ds_ystep;
+    do {
+        var x0 = (xfrac >> FRACBITS) & 63, y0 = (yfrac >> FRACBITS) & 63;
+        var x1 = (x0 + 1) & 63, y1 = (y0 + 1) & 63;
+        var fu = xfrac & (FRACUNIT - 1), fv = yfrac & (FRACUNIT - 1);
+        var c00 = PIX_LUT[cm + (src[y0 * 64 + x0] & 0xff)];
+        var c01 = PIX_LUT[cm + (src[y0 * 64 + x1] & 0xff)];
+        var c10 = PIX_LUT[cm + (src[y1 * 64 + x0] & 0xff)];
+        var c11 = PIX_LUT[cm + (src[y1 * 64 + x1] & 0xff)];
+        viewbuffer[dest++] = texLerp(texLerp(c00, c01, fu), texLerp(c10, c11, fu), fv);
+        xfrac = (xfrac + xstep) | 0;
+        yfrac = (yfrac + ystep) | 0;
+    } while (count--);
+}
+function R_DrawSpanMip() {
+    var xfrac = ds_xfrac, yfrac = ds_yfrac;
+    var dest = ylookup[ds_y] + columnofs[ds_x1];
+    var count = ds_x2 - ds_x1;
+    if (count < 0 || count >= 2 * RW) return;  // JS guard vs C UB
+    var stx = ds_xstep < 0 ? -ds_xstep : ds_xstep;
+    var sty = ds_ystep < 0 ? -ds_ystep : ds_ystep;
+    var step = stx > sty ? stx : sty;           // max-axis step picks the depth
+    if (step < (FRACUNIT << 1) || step >= (FRACUNIT << 3)) {
+        R_DrawSpan(); return;                   // pass bands / grazing horizon:
+    }                                           //   vanilla — NEVER solid bands
+    var wid = step < (FRACUNIT << 2) ? 2 : 4;
+    var src = ds_source, cm = ds_colormap;
+    var xstep = ds_xstep, ystep = ds_ystep;
+    var n2 = wid * wid, half = n2 >> 1, sh = (n2 === 4) ? 2 : 4;
+    do {
+        var x0 = (xfrac >> FRACBITS) & 63, y0 = (yfrac >> FRACBITS) & 63;
+        var rS = 0, gS = 0, bS = 0, c;
+        for (var dr = 0; dr < wid; dr++) {
+            var rowb = ((y0 + dr) & 63) * 64;
+            for (var dk = 0; dk < wid; dk++) {
+                c = PIX_LUT[cm + (src[rowb + ((x0 + dk) & 63)] & 0xff)];
+                rS += c & 0xff; gS += (c >> 8) & 0xff; bS += (c >> 16) & 0xff;
+            }
+        }
+        viewbuffer[dest++] = 0xff000000
+            | ((((bS + half) >> sh) & 0xff) << 16)
+            | ((((gS + half) >> sh) & 0xff) << 8)
+            |  (((rS + half) >> sh) & 0xff);
+        xfrac = (xfrac + xstep) | 0;
+        yfrac = (yfrac + ystep) | 0;
     } while (count--);
 }
 
@@ -2186,6 +2394,7 @@ function R_RenderSegLoop() {
         if (segtextured) {
             angle = ((rw_centerangle + xtoviewangle[rw_x]) >>> 0) >>> ANGLETOFINESHIFT;
             texturecolumn = (rw_offset - FixedMul(finetangent[angle], rw_distance)) | 0;
+            dc_fu = texturecolumn & (FRACUNIT - 1);   // DEVIATION (texture-scaling): keep the u fraction for bilinear walls
             texturecolumn >>= FRACBITS;
             index = rw_scale >> LIGHTSCALESHIFT;
             if (index >= MAXLIGHTSCALE) index = MAXLIGHTSCALE - 1;
@@ -2197,8 +2406,9 @@ function R_RenderSegLoop() {
             dc_yl = yl; dc_yh = yh;
             dc_texturemid = rw_midtexturemid;
             var c = R_GetColumn(midtexture, texturecolumn);
-            dc_source = c[0]; dc_srcoff = c[1];
-            colfunc();
+            dc_source = c[0]; dc_srcoff = c[1]; dc_texid = midtexture;
+            dc_srcoff2 = R_GetColumn(midtexture, texturecolumn + 1)[1];
+            wallcolfunc();
             ceilingclip[rw_x] = viewheight;
             floorclip[rw_x] = -1;
         } else {
@@ -2210,8 +2420,9 @@ function R_RenderSegLoop() {
                     dc_yl = yl; dc_yh = mid;
                     dc_texturemid = rw_toptexturemid;
                     var c2 = R_GetColumn(toptexture, texturecolumn);
-                    dc_source = c2[0]; dc_srcoff = c2[1];
-                    colfunc();
+                    dc_source = c2[0]; dc_srcoff = c2[1]; dc_texid = toptexture;
+                    dc_srcoff2 = R_GetColumn(toptexture, texturecolumn + 1)[1];
+                    wallcolfunc();
                     ceilingclip[rw_x] = mid;
                 } else ceilingclip[rw_x] = yl - 1;
             } else if (markceiling) ceilingclip[rw_x] = yl - 1;
@@ -2224,8 +2435,9 @@ function R_RenderSegLoop() {
                     dc_yl = mid; dc_yh = yh;
                     dc_texturemid = rw_bottomtexturemid;
                     var c3 = R_GetColumn(bottomtexture, texturecolumn);
-                    dc_source = c3[0]; dc_srcoff = c3[1];
-                    colfunc();
+                    dc_source = c3[0]; dc_srcoff = c3[1]; dc_texid = bottomtexture;
+                    dc_srcoff2 = R_GetColumn(bottomtexture, texturecolumn + 1)[1];
+                    wallcolfunc();
                     floorclip[rw_x] = mid;
                 } else floorclip[rw_x] = yh + 1;
             } else if (markfloor) floorclip[rw_x] = yh + 1;
