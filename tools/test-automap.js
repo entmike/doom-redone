@@ -98,6 +98,71 @@ AM.Drawer();
 check('ML_MAPPED draws red walls', countPix(p => p === redRGB) > 0, countPix(p => p === redRGB));
 run('G.players[0].powers[4] = 0');
 
+// ---- audit #3: MAP-artifact persistence + C-literal power counter semantics ----
+// P_PlayerThink's power counters used to be a sweeping loop whose else branch
+// decremented the allmap power (index 4) — the MAP artifact died in ONE tic,
+// starving the GRAYS+3 consumer above (am_map.js, gospel am_map.c:1160). C
+// (p_user.c:336-356) is per-power ifs: strength counts up; invulnerability /
+// invisibility / infrared / ironfeet count down; the allmap power is NEVER
+// decremented (it persists the whole level).
+{
+  // Baseline the existing check's comment promised but never asserted:
+  // allmap OFF + unmapped lines on a fresh level => zero GRAYS+3 pixels.
+  AM.Drawer();
+  check('allmap OFF + unmapped: zero GRAYS+3 pixels (non-vacuous baseline)',
+    countPix(p => p === gray3RGB) === 0);
+
+  // Persistence through real sim tics (the decay bug zeroed it in one).
+  run('G.players[0].powers[4] = 1');
+  run(`(function () { for (var i = 0; i < 60; i++)
+    G.G_Ticker({forwardmove:0, sidemove:0, angleturn:0, buttons:0}); })()`);
+  check('MAP artifact survives 60 tics (C never decrements the allmap power)',
+    run('G.players[0].powers[4]') === 1);
+
+  // Consumer alive end-to-end: the persisted power draws unmapped GRAYS+3.
+  AM.Drawer();
+  check('persisted allmap draws GRAYS+3 (artifact functional end-to-end)',
+    countPix(p => p === gray3RGB) > 100);
+  run('G.players[0].powers[4] = 0');
+
+  // C-literal counter semantics (p_user.c:339-352). Port power indices:
+  // strength 0, invisibility 1, invulnerability 2, ironfeet 3, allmap 4, infrared 5.
+  const ctr = run(`(function () {
+    var pl = G.players[0];
+    pl.powers[0] = 5; pl.powers[2] = 5; pl.powers[5] = 5; pl.powers[3] = 5;
+    for (var i = 0; i < 3; i++) G.G_Ticker({forwardmove:0,sidemove:0,angleturn:0,buttons:0});
+    return [pl.powers[0], pl.powers[2], pl.powers[5], pl.powers[3]];
+  })()`);
+  check('counters: strength 5->8 UP; invuln/infrared/ironfeet 5->2 DOWN after 3 tics',
+    ctr.join() === '8,2,2,2', ctr);
+
+  // Invisibility clears MF_SHADOW on the tic it hits 0 (p_user.c:345-347).
+  // The mask comes from P_GivePower's own flag write — MF_SHADOW is
+  // module-local in game.js and not visible to vm evals.
+  const sh = run(`(function () {
+    var pl = G.players[0];
+    pl.powers[0] = 0; pl.powers[1] = 0; pl.powers[2] = 0; pl.powers[3] = 0; pl.powers[5] = 0;
+    var f0 = pl.mo.flags;
+    G.P_GivePower(pl, 1);                       // pw_invisibility: MF_SHADOW + powers[1]=1
+    var shadowMask = pl.mo.flags & ~f0;         // the bits the give set
+    var gave = pl.powers[1];
+    G.G_Ticker({forwardmove:0,sidemove:0,angleturn:0,buttons:0});
+    return { gave: gave, cleared: (pl.mo.flags & shadowMask) === 0, left: pl.powers[1] };
+  })()`);
+  check('invisibility: granted=1, hits 0 after one tic, MF_SHADOW cleared',
+    sh.gave === 1 && sh.cleared && sh.left === 0, sh);
+
+  // Source pin: sweeping loop gone, C-literal ifs present, no allmap decrement.
+  const gsrc = fs.readFileSync(path.join(root, 'src/game.js'), 'utf8');
+  const pts = gsrc.slice(gsrc.indexOf('function P_PlayerThink'));
+  check('P_PlayerThink source pin: C-literal power ifs, no allmap decrement, loop gone',
+    !/for \(var i = 1; i < 6/.test(pts.slice(0, 3000)) &&
+    /if \(player\.powers\[pw_strength\]\) player\.powers\[pw_strength\]\+\+;/.test(pts.slice(0, 3000)) &&
+    !/powers\[pw_allmap\]/.test(pts.slice(0, 3000)) &&
+    /--player\.powers\[pw_invisibility\]/.test(pts.slice(0, 3000)) &&
+    /flags &= ~MF_SHADOW/.test(pts.slice(0, 3000)));
+}
+
 // ---- follow mode tracks player -------------------------------------------------
 const s1 = AM._state();
 const px = G.player.mo.x, py = G.player.mo.y;

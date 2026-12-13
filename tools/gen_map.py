@@ -852,8 +852,11 @@ for by in range(bh):
         offsets += struct.pack('<H', 4*(bw*bh) + 2 + len(blockdata))
         blockdata += struct.pack('<H', len(ids)) + b''.join(struct.pack('<H', i) for i in ids)
 BLOCKMAP += offsets + blockdata
-# rewrite in vanilla form: offsets (shorts into blockmaplump), lists
-# "count id0 id1 ... 0xFFFF"
+# vanilla form: offsets (shorts into blockmaplump), lists = "id0 id1 ... 0xFFFF"
+# NO count word: retail DOOM1.WAD v1.9 (sha256 1d7d43be...) blockmap lists carry
+# none, and vanilla iterators (p_maputl.c P_BlockLinesIterator) walk raw words
+# until -1. engine.js reads them verbatim; generated maps must match the retail
+# format or every vanilla engine (and the oracle) misreads the first word.
 _bmoff = b''; _bmdata = b''
 for by in range(bh):
     for bx in range(bw):
@@ -861,7 +864,6 @@ for by in range(bh):
         # short index into blockmaplump (C: blockmaplump is short* and the
         # table holds *short* offsets, not byte offsets)
         _bmoff += struct.pack('<H', (bw * bh + 4) + len(_bmdata) // 2)
-        _bmdata += struct.pack('<H', len(ids))
         for i in ids: _bmdata += struct.pack('<H', i)
         _bmdata += b'\xff\xff'
 BLOCKMAP = struct.pack('<hhhh', orgx, orgy, bw, bh) + _bmoff + _bmdata

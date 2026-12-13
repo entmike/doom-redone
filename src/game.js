@@ -1484,6 +1484,14 @@
   G.menuactive = false; G.automapactive = false;
   G.playeringame = [true, false, false, false];
   G.consoleplayer = 0; G.leveltime = 0;
+  // g_game.c:123 — gametic: MONOTONIC master tic counter, incremented once per
+  // executed tic at G_Ticker's tail (mirrors the caller-side `G_Ticker();
+  // gametic++;` in d_main.c:384). NEVER reset: loadLevel zeroes leveltime but
+  // not this; g_game.c:470 only snapshots it (levelstarttic = gametic).
+  // A_Tracer's `gametic & 3` trail gate reads it (movement-audit finding #2
+  // fix): gating on leveltime re-phased the rocket trail and its
+  // P_Random()&3 consumption at every level load, breaking C's RNG interleave.
+  G.gametic = 0;
   G.totalkills = 0; G.totalitems = 0; G.totalsecret = 0;
   G.respawnmonsters = false; G.fastparm = false; G.soundblocks = false;
   G.levelExit = false;
@@ -1655,21 +1663,39 @@
   }
   def("P_SetThingPosition", P_SetThingPosition);
   def("P_UnsetThingPosition", P_UnsetThingPosition);
+  // R_PointOnSide — r_main.c:162 EXACT: axis-aligned node cases, int32
+  // overflow shortcut, duplicated cross product. Follows the
+  // P_PointOnLineSide override precedent below (engine.js copies diverge;
+  // C wins per ARCHITECTURE.md).
+  function R_PointOnSide(x, y, node) {
+    if (!node.dx) { if (x <= node.x) return node.dy > 0 ? 1 : 0; return node.dy < 0 ? 1 : 0; }
+    if (!node.dy) { if (y <= node.y) return node.dx < 0 ? 1 : 0; return node.dx > 0 ? 1 : 0; }
+    var dx = (x - node.x) | 0, dy = (y - node.y) | 0;
+    if (((node.dy ^ node.dx ^ dx ^ dy) & 0x80000000))
+      return ((node.dy ^ dx) & 0x80000000) ? 1 : 0;
+    var left = G.FixedMul(node.dy >> FRACBITS, dx);
+    var right = G.FixedMul(dy, node.dx >> FRACBITS);
+    return right < left ? 0 : 1;
+  }
+  // R_PointInSubsector — r_main.c:795 EXACT: BSP descent from the root
+  // (numnodes-1) through R_PointOnSide, leaf when nodenum & 0x8000.
+  // The previous inline comparator lacked the axis-aligned-node cases and
+  // the overflow shortcut and compared swapped operands: it agreed with C
+  // everywhere except boundary/coincident points — and DEMO1 tic 2094
+  // (player stepping onto the stair septets at (-726,827)u) flipped one
+  // split -> wrong subsector -> floorz pinned to the bottom sector
+  // (-6815744 instead of -2097152) -> player free-fell under gravity
+  // instead of stair-snapping (z diverged at 2105, x/y at 2106, friction
+  // onset 2 tics late).
   def("R_PointInSubsector", function (x, y) {
-    var m = md(), nodes = m.nodes;
-    if (m.numnodes === 0 || nodes.length === 0) return 0;
-    var n = nodes[nodes.length - 1];
-    while (!(n.isSubsector !== undefined ? n.isSubsector : (n.children === undefined))) {
-      // R_PointOnSide (r_main.c): sign of cross product of node dx,dy
-      var left = FixedMul(y - n.y, (n.dx >> FRACBITS)) ;
-      var right = FixedMul((n.dy >> FRACBITS), x - n.x);
-      if (right < left) n = n.front || m.nodes[n.children[0]] || m.subsectors[n.children[0] & 0x7fff];
-      else n = n.back || m.nodes[n.children[1]] || m.subsectors[n.children[1] & 0x7fff];
-      if (n.subsector !== undefined || n.sector !== undefined && n.firstline === undefined) { n.isSubsector = true; break; }
-      if (n.isSubsector) break;
+    var m = md();
+    if (m.numnodes === 0 || m.nodes.length === 0) return m.subsectors[0];
+    var nodenum = m.numnodes - 1;
+    while (!(nodenum & 0x8000)) {                              // NF_SUBSECTOR
+      var node = m.nodes[nodenum];
+      nodenum = node.children[R_PointOnSide(x, y, node)];
     }
-    if (n.isSubsector) return n.num !== undefined ? n.num : (n.index || 0);
-    return n;
+    return m.subsectors[nodenum & ~0x8000];
   });
   // P_PointOnLineSide — p_maputl.c:58 EXACT, incl. the overflow fast path.
   // Unconditional override: engine.js's copy inverts two branches vs C
@@ -2193,7 +2219,15 @@
     var mobj = {
       x: x, y: y, z: z, momx: 0, momy: 0, momz: 0, angle: 0,
       radius: info.radius, height: info.height, flags: info.flags,
-      health: info.spawnhealth, reactiontime: 0, threshold: 0, movedir: 8,
+      // TREE FIDELITY (p_mobj.c): P_SpawnMobj never assigns movedir — the
+      // zero-initialized mobj leaves it DI_EAST(0); oracle M-trace shows
+      // movedir=0 for every monster at tic 0. movedir:8 (DI_NODIR) here
+      // skipped NCD's "keep old direction" escape branch (p_enemy.c:441
+      // olddir != DI_NODIR): DEMO3 tic 1372/1374 the two imps near
+      // (-912,-2544) picked SW/S chase dirs while the identical draw
+      // values produced NW in the tree. Dormant in DEMO1/2 (corridor
+      // fights: direct route succeeds before olddir is consulted).
+      health: info.spawnhealth, reactiontime: 0, threshold: 0, movedir: 0,
       target: null, tracer: null, src: null, floorz: 0, ceilingz: 0,
       lastlook: 0, damagecount: 0, movecount: 0, refire: 0,
       type: type, info: info, player: null, spawnpoint: null,
@@ -2280,7 +2314,14 @@
         // p_mobj.c:152-154: re-read mo->x/mo->y EVERY iteration — P_TryMove
         // committed the previous half-step; caching pre-loop x/y made the
         // second sub-step travel half the momentum.
-        ptryx = (mo.x + (xmove >> 1)) | 0; ptryy = (mo.y + (ymove >> 1)) | 0;
+        // p_mobj.c:154-155 (audit #5): the TRIAL position uses xmove/2 — C
+        // int division, truncation toward zero — while the remainder keeps
+        // xmove >>= 1 (arithmetic shift, floor). Using >> for BOTH walked a
+        // negative odd axis one fixed unit past C's trial whenever the branch
+        // fired via the OTHER axis (the condition is signed, so a large-
+        // negative axis never halves itself — it rides the positive axis's
+        // branch and its /2-vs->>1 difference lands in that trial position).
+        ptryx = (mo.x + (xmove / 2 | 0)) | 0; ptryy = (mo.y + (ymove / 2 | 0)) | 0;
         xmove >>= 1; ymove >>= 1;
       } else {
         ptryx = (mo.x + xmove) | 0; ptryy = (mo.y + ymove) | 0;
@@ -2314,6 +2355,7 @@
     }
   }
   G.P_XYMovement = P_XYMovement;
+G.P_ZMovement = P_ZMovement;                           // exported for tests (accel gate)
   // P_ZMovement (p_mobj.c)
   function P_ZMovement(mobj) {
     if (mobj.player && mobj.z < mobj.floorz) {
@@ -2460,6 +2502,13 @@
     angle = angle >>> 0;
     angle >>= 0;
     var ang = (angle >>> 19) & 0x1fff;
+    shootthing = t1;                                   // p_map.c:1057 — REQUIRED: PTR_AimTraverse/PTR_ShootTraverse
+                                                       // self-skip (th == shootthing) depends on this stale-slot write.
+                                                       // Missing it left shootthing = last P_LineAttack's shooter, so
+                                                       // P_BulletSlope's probes could target the player (cone midpoint
+                                                       // 0) instead of the first monster — flipping marginal hits
+                                                       // (DEMO1 tic 1033: port killed a zombie the oracle's slope -5086
+                                                       // missed; cascaded into tic 1319 sergeant divergence).
     var x2 = (t1.x + (distance >> FRACBITS) * fcos(ang)) | 0; // plain int mul (p_map.c:581)
     var y2 = (t1.y + (distance >> FRACBITS) * fsin(ang)) | 0;
     shootz = (t1.z + (t1.height >> 1) + 8 * FU) | 0;
@@ -2781,42 +2830,58 @@
   }
   // P_ChangeSector (p_map.c:1320)
   var crushchange = false;
+  // PIT_ChangeSector — gospel p_map.c:1364-1420 (tree-verified 2026-12-13).
+  // Corpses caught by a moving sector crunch to S_GIBS (non-solid, flattened);
+  // dropped items are removed; ONLY shootable things that don't fit set nofit,
+  // and P_ChangeSector returns nofit — movers revert the height change on it
+  // (p_floor.c:72-101). PIT always returns true ("keep checking (crush other
+  // things)"). Previous port version deviated: no corpse/dropped/shootable
+  // branches, NOCLIP early-out, inverted veto wiring (returned false on any
+  // clip → mover reverted where the tree continues), blood-before-damage RNG
+  // order, hardcoded blood z. DEMO1 tic 1910: tree gibbed one zombie corpse
+  // (st 202→895) while the port left it XDIE9 — fixed by this rewrite.
+  var nofit = false;                                       // p_map.c:1358 global
   function PIT_ChangeSector(thing) {
-    if (thing.flags & MF_NOCLIP) return true;
-    if (!P_ThingHeightClip(thing)) {
-      if (crushchange && !(G.leveltime & 3)) {
-        if (!(thing.flags & MF_NOBLOOD)) {
-          var mo = P_SpawnMobj(thing.x, thing.y, thing.z + 24 * FU, MT_BLOOD);
-          mo.momx = (P_Random() - P_Random()) << 12;
-          mo.momy = (P_Random() - P_Random()) << 12;
-          mo.flags &= ~MF_NOBLOCKMAP;                      // C leaves NOBLOCKMAP; keep C: revert
-          mo.flags |= MF_NOBLOCKMAP;
-        }
-        if (!thing.player) P_DamageMobj(thing, null, null, 10);
-        else {
-          // player crush: damage (players take 10/4tics via same path)
-          P_DamageMobj(thing, null, null, 10);
-        }
-      }
-      return false;
+    if (P_ThingHeightClip(thing)) return true;             // keep checking
+    // crunch bodies to giblets
+    if (thing.health <= 0) {
+      P_SetMobjState(thing, statenames.S_GIBS);
+      thing.flags &= ~MF_SOLID;
+      thing.height = 0;
+      thing.radius = 0;
+      return true;
     }
-    return true;
+    // crunch dropped items
+    if (thing.flags & MF_DROPPED) {
+      P_RemoveMobj(thing);
+      return true;
+    }
+    if (!(thing.flags & MF_SHOOTABLE)) return true;        // assume it is bloody gibs or something
+    nofit = true;
+    if (crushchange && !(G.leveltime & 3)) {
+      // ⚠ damage BEFORE blood: a crush kill consumes P_Random()&3 inside
+      // P_KillMobj before the 4 blood-momentum draws (tree order, p_map.c:1404).
+      P_DamageMobj(thing, null, null, 10);
+      // spray blood in a random direction
+      var mo = P_SpawnMobj(thing.x, thing.y, thing.z + (thing.height >> 1), MT_BLOOD);
+      mo.momx = (P_Random() - P_Random()) << 12;
+      mo.momy = (P_Random() - P_Random()) << 12;
+    }
+    return true;                                           // keep checking (crush other things)
   }
   function P_ChangeSector(sector, crush) {
+    nofit = false;
     crushchange = crush;
     // blockbox is m_bbox.h order [BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT]
-    // (engine.js:48). Vanilla returns !P_BoxIterator (p_spec.c:1218): true
-    // ONLY when some thing vetoes the move. The old form started res=true and
-    // scanned bb in [LEFT,RIGHT,TOP,BOTTOM] order — zero-iteration y loop on
-    // most sectors, and inverted polarity anyway, so every floor mover
-    // (T_MovePlane floor branch) was reverted on its first tic.
+    // (engine.js:48). Returns nofit (p_map.c:1444): TRUE only when a shootable
+    // thing didn't fit; p_floor.c movers then revert + re-run. The old port
+    // derivation (res from callback false-returns) inverted that polarity.
     var bb = sector.blockbox;
-    var res = false;
-    if (!bb) return false;
+    if (!bb) return nofit;
     for (var y = bb[1]; y <= bb[0]; y++)        // BOTTOM..TOP
       for (var x = bb[2]; x <= bb[3]; x++)      // LEFT..RIGHT
-        if (!P_BlockThingsIterator(x, y, PIT_ChangeSector)) res = true;
-    return res;
+        P_BlockThingsIterator(x, y, PIT_ChangeSector);
+    return nofit;
   }
   G.P_ChangeSector = P_ChangeSector;
 
@@ -2876,13 +2941,13 @@
               door.sector.specialdata = null; P_RemoveThinker(door.thinker); break;
             default: break;
           }
-        } else if (res === crushed) {
-          switch (door.type) {
-            case blazeRaise: case normal:
-              door.direction = 0; door.topcountdown = door.topwait; break;
-            default: door.sector.specialdata = null; P_RemoveThinker(door.thinker); break;
-          }
         }
+        // ⚠ NO crushed branch here — C's case 1 (p_doors.c:157-203) handles
+        // only pastdest; a blocked rising door is simply retried next tic
+        // (crush damage comes from T_MovePlane/P_ChangeSector itself). The
+        // port once grew an else-if crushed arm (freeze+wait for normal/
+        // blazeRaise, full removal otherwise) that does not exist in the
+        // gospel — removed 2026-12-13 (demo-drift sweep).
         break;
     }
   }
@@ -3959,16 +4024,17 @@
       if (!okp) return;
     }
     switch (line.special) {
-      // DEVIATION (dev-map only, NOT gospel): p_spec.c P_ShootSpecialLine has
-      // only cases 24/46/47. Special 2 is gospel W1 CROSS (P_CrossSpecialLine
-      // case 2), not a shoot response; map01.json's packer put it on a
-      // shootable one-sided switch, so the dev map needs this arm. Real WAD
-      // lines with special 2 get an extra shoot response vs vanilla.
-      case 2:
-        EV_DoDoor(line, open);
-        P_ChangeSwitchTexture(line, 0);
-        line.special = 0;                                  // W1 = once
-        break;
+      // Gospel p_spec.c:969-1010: ONLY cases 24/46/47 — no case 2. A dev-map
+      // "case 2" shoot arm lived here (special 2 is gospel W1 CROSS via
+      // P_CrossSpecialLine, p_spec.c:553, not a shoot response); it made
+      // real-WAD special-2 lines open when SHOT and desynced demo replays:
+      // DEMO2 (E1M3) pellets at tics 2403-2406 hit the tag-11 door lines
+      // 733-735 (sp=2), opened door group 11 at tic 2405 vs the recording's
+      // USE at 2440 (tree DTIC btn=02@2440), raising sector 30's ceiling
+      // 35 tics early → imp sight at 2435 flipped (ch30 156 > eye 138) →
+      // imp woke 50 tics early → position/hp diverged from tic 2501.
+      // Dev maps wanting shoot-open doors must use gospel special 46
+      // (OPEN DOOR impact), not 2.
       case 24:                                            // RAISE FLOOR
         EV_DoFloor(line, raiseFloor);
         P_ChangeSwitchTexture(line, 0);
@@ -3990,8 +4056,14 @@
     var line = linedefs[linenum], ok;
     if (!thing.player) {
       switch (thing.type) {                                // missiles must not trigger
-        case -3: return;                                    // (missile types not ported)
-      }
+        case MT_ROCKET: case MT_PLASMA: case MT_BFG:       // p_spec.c:500-507 EXACT —
+        case MT_TROOPSHOT: case MT_HEADSHOT: case MT_BRUISERSHOT:
+          return;                                          // the old `case -3` never
+      }                                                    // matched any real type, so
+      // rockets triggered doors/lifts 25 tics early (DEMO1
+      // tic 2061: rocket crossed linedef 161 special 88 →
+      // specialdata on the stair lift while the tree excluded
+      // it; cascaded into floorz/z/x-y divergence at 2094+).
       ok = 0;
       switch (line.special) {
         case 39: case 97: case 125: case 126: case 4: case 10: case 88:
@@ -4126,6 +4198,37 @@
   }
   G.P_UpdateSpecials = P_UpdateSpecials;
 
+  // P_SpawnDoorCloseIn30 / P_SpawnDoorRaiseIn5Mins (p_doors.c:505-565) —
+  // dedicated sector-special spawners. C's special 10 is a NORMAL-type door
+  // that sits still 30s (direction 0, countdown 30*35) then closes and
+  // unlinks; special 14 is direction 2 (initial wait) with topheight =
+  // FindLowestCeiling−4FU and countdown 5*60*35. Both helpers CLEAR
+  // sector->special (unlike the P_SpawnSpecials loop) and set specialdata.
+  // The port once routed 10/14 through EV_DoDoor with the wrong type and
+  // geometry (close30ThenOpen semantics; raw ceilingheight) — fixed
+  // 2026-12-13 (demo-drift sweep).
+  function P_SpawnDoorCloseIn30(sector) {
+    var door = { thinker: null, sector: sector, type: normal, direction: 0,
+      speed: VDOORSPEED, topcountdown: 30 * 35, topwait: VDOORWAIT, topheight: 0 };
+    door.thinker = door;
+    door.function = T_VerticalDoor;
+    P_AddThinker(door);
+    sector.specialdata = door;
+    sector.special = 0;                                    // p_doors.c:514
+  }
+  function P_SpawnDoorRaiseIn5Mins(sector) {
+    var door = { thinker: null, sector: sector, type: raiseIn5Mins, direction: 2,
+      speed: VDOORSPEED, topcountdown: 5 * 60 * 35, topwait: VDOORWAIT,
+      topheight: P_FindLowestCeilingSurrounding(sector) - 4 * FU };
+    door.thinker = door;
+    door.function = T_VerticalDoor;
+    P_AddThinker(door);
+    sector.specialdata = door;
+    sector.special = 0;
+  }
+  G.P_SpawnDoorCloseIn30 = P_SpawnDoorCloseIn30;
+  G.P_SpawnDoorRaiseIn5Mins = P_SpawnDoorRaiseIn5Mins;
+
   // ---------------------------------------------------------------- P_SpawnSpecials (p_spec.c:1239)
   function P_SpawnSpecials() {
     levelTimer = false;                                    // -avg/-timer: not applicable
@@ -4142,10 +4245,10 @@
           continue;                                         // do NOT clear
         case 8: P_SpawnGlowingLight(sector); break;
         case 9: G.totalsecret++; break;                     // SECRET SECTOR
-        case 10: EV_DoDoor({ tag: sector.tag }, close30ThenOpen); break;
+        case 10: P_SpawnDoorCloseIn30(sector); break;
         case 12: P_SpawnStrobeFlash(sector, SLOWDARK, 1); break;
         case 13: P_SpawnStrobeFlash(sector, FASTDARK, 1); break;
-        case 14: EV_DoDoor({ tag: sector.tag }, raiseIn5Mins); break;
+        case 14: P_SpawnDoorRaiseIn5Mins(sector); break;
         case 17: P_SpawnFireFlicker(sector); break;
         case 0: break;
         default: break;                                     // C I_errors; port: leave in place
@@ -4590,8 +4693,13 @@
       P_SetMobjState(target, target.info.painstate);
     }
     target.reactiontime = 0;
-    if ((!target.threshold /*|| target.type === MT_VILE*/) &&
-      source && source !== target /*&& source.type !== MT_VILE*/) {
+    // p_inter.c:905-908 — BOTH VILE clauses are gospel: a VILE target
+    // re-acquires even with threshold set, and a VILE SOURCE never
+    // re-targets its victims (vile fire doesn't make victims chase the
+    // burner). The port once had the target clause commented out and the
+    // source clause missing entirely (2026-12-13 demo-drift sweep).
+    if ((!target.threshold || target.type === MT_VILE) &&
+      source && source !== target && source.type !== MT_VILE) {
       target.target = source;
       target.threshold = BASETHRESHOLD;
       if (target.state === states[target.info.spawnstate] && target.info.seestate !== 0)
@@ -5302,7 +5410,10 @@
   //     contains none; ported verbatim per brief ("copy whatever the C ACTUALLY
   //     says"). Exit handling = G_ExitLevel for eps 2/3 (SIGIL 7 falls through).
   //
-  // gametic → G.leveltime (port has no gametic; P_Ticker increments leveltime).
+  // gametic → G.gametic (monotonic master tick; G_Ticker-tail increment). The
+  // port once substituted G.leveltime here — fixed per movement-audit finding
+  // #2 (leveltime resets per level, re-phasing A_Tracer's trail + its
+  // P_Random()&3 consumption vs C's session-long gametic).
   // P_CheckSight → G.P_CheckSight; thing-position → G.P_UnsetThingPosition /
   // G.P_SetThingPosition (engine-provided, as elsewhere in game.js).
   // ============================================================================
@@ -5357,7 +5468,7 @@
 
   // p_enemy.c:1021 — homing tracer (C has no static distance helper)
   function A_Tracer(actor) {
-    if (G.leveltime & 3) return;                             // C: gametic & 3
+    if (G.gametic & 3) return;                              // C: gametic & 3 (p_enemy.c:1029) — monotonic master tick, NOT leveltime (audit #2)
     P_SpawnPuff(actor.x, actor.y, actor.z);
     var th = P_SpawnMobj((actor.x - actor.momx) | 0, (actor.y - actor.momy) | 0, actor.z, MT_SMOKE);
     th.momz = FU;
@@ -5882,7 +5993,12 @@
       player.viewz = (player.mo.z + player.viewheight) | 0;   // ⚠ overwrites clamp — verbatim
       return;
     }
-    var angle = ((G.FINEANGLES / 20) * G.leveltime) & G.FINEMASK;
+    // C p_user.c:108: angle = (FINEANGLES/20*leveltime)&FINEMASK — FINEANGLES/20
+    // is C INT division (8192/20 = 409). A float 409.6 truncated by & drifts
+    // the bob sine phase ±1-2 indices off C (audit #6 — view-only, but the bob
+    // pattern was never C-locked). |0 pins the int step; the & then wraps mod
+    // 2^32 exactly like C's int ops for any real leveltime.
+    var angle = (((G.FINEANGLES / 20) | 0) * G.leveltime) & G.FINEMASK;
     var bob = FixedMul((player.bob / 2) | 0, fsin(angle));
     if (player.playerstate === PST_LIVE) {
       player.viewheight += player.deltaviewheight;
@@ -5955,15 +6071,20 @@
       if (!player.usedown) { player.usedown = true; P_UseLines(player); }
     } else player.usedown = false;
     P_MovePsprites(player);
-    // power counters (only pw_strength/invul semantics in scope)
+    // Counters, time dependent power ups (p_user.c:336-356) — C-literal
+    // per-power ifs, NOT a sweeping loop (movement-audit finding #3): the loop
+    // form's else branch decremented the allmap power (index 4), killing the
+    // MAP artifact in one tic and starving am_map.js's GRAYS+3 unmapped-wall
+    // consumer (am_map.c:1160). C never decrements it — the artifact persists
+    // the whole level. strength counts up; invulnerability, invisibility (MF_SHADOW
+    // clears on the tic it reaches 0), infrared, ironfeet count down.
     if (player.powers[pw_strength]) player.powers[pw_strength]++;
-    for (var i = 1; i < 6; i++) {
-      if (player.powers[i]) {
-        if (i === pw_invisibility) { if (!--player.powers[i]) player.mo.flags &= ~MF_SHADOW; }
-        else if (i === pw_ironfeet) { if (!--player.powers[i]) { } }
-        else player.powers[i]--;
-      }
+    if (player.powers[pw_invulnerability]) player.powers[pw_invulnerability]--;
+    if (player.powers[pw_invisibility]) {
+      if (!--player.powers[pw_invisibility]) player.mo.flags &= ~MF_SHADOW;
     }
+    if (player.powers[pw_infrared]) player.powers[pw_infrared]--;
+    if (player.powers[pw_ironfeet]) player.powers[pw_ironfeet]--;
     if (player.damagecount) player.damagecount--;
     if (player.bonuscount) player.bonuscount--;
     player.fixedcolormap = 0;
@@ -6161,6 +6282,20 @@
     G.playeringame = [true, false, false, false];
     G.secretexit = false; G.didsecret = false;             // fresh episode start
     G.paused = false;
+    // ⚠ DEVIATION from C — gametic anchor (2026-12-13 demo-drift sweep): C
+    // never resets gametic (d_main counts every tic since launch, including
+    // title/intermission gaps via TryRunTics), so A_Tracer's (gametic&3) trail
+    // phase — and its 6-roll consumption per aligned tic (puff 4 + smoke 2,
+    // audit #2) — depends on session history even C cannot reproduce (title
+    // dwell). The port runs no G_Ticker in gaps, so it cannot match C's
+    // counter value either. Anchoring to 0 at level start keeps the gate class
+    // identical (every 4th tic) AND makes record→replay + cross-session demos
+    // bit-reproducible — proven by tools/do-demo-repro.js (pre-fix the
+    // carry-over replay diverged at the first tracer injection, prndindex ±6;
+    // post-fix all runs identical). gametic's only sim consumer is A_Tracer
+    // (sweep-verified); p_saveg.c never serializes it. Item-2's "never reset"
+    // pin (test-rng) flips to "re-anchored at InitNew".
+    G.gametic = 0;
     M_ClearRandomX();
     loadLevel();
   }
@@ -6274,6 +6409,16 @@
       cmd.buttons = ticcmd.buttons | 0;
     }
     P_Ticker();
+    // d_main.c:384 / TryRunTics — the caller runs `G_Ticker(); gametic++;`:
+    // one increment per executed tic, INCLUDING tics where P_Ticker early-
+    // returned (paused / menuactive — C's G_Ticker still ran, so gametic
+    // still counted). Folded into the tail here so vm-driven tests calling
+    // G_Ticker directly see the same cadence. Monotonic — no reset seam
+    // touches it. Residual vs C: C's TryRunTics also ticks (counts) during
+    // title/intermission/finale/wipe gaps; the port runs no G_Ticker there
+    // (pre-existing no-catch-up architecture), so the session phase offset
+    // differs by gap length — deterministic either way.
+    G.gametic++;
   }
   G.G_Ticker = G_Ticker;
   function P_Ticker() {

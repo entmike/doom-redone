@@ -245,6 +245,18 @@ function drawState() {
     });
     compositeOverlay();
   } else {
+    // DEVIATION free-look: keyboard pitch (PageUp = up, PageDown = down),
+    // held-impulse per RENDERED frame; menu open suspends it (the mouse path
+    // is likewise inert there — menus release the pointer lock).
+    if (freelookEnabled && typeof viewpitch !== 'undefined') {
+      const kd = (keys['PageUp'] ? 1 : 0) - (keys['PageDown'] ? 1 : 0);
+      if (kd && !(window.MEN && MEN.menuactive)) {
+        const t = performance.now();
+        const dt = keyPitchAt ? Math.min(0.1, (t - keyPitchAt) / 1000) : 0;
+        keyPitchAt = t;
+        if (dt > 0) R_SetViewPitch(viewpitch + kd * FREELOOK_KEY_PITCH_RATE * dt);
+      } else keyPitchAt = 0;
+    } else keyPitchAt = 0;
     // 3D view + border draw at PHYSICAL resolution straight into viewbuffer.
     R_RenderPlayerView(player);
     R_DrawViewBorder();                 // pattern border outside the view
@@ -299,13 +311,14 @@ window.simStats = function () { return { simTic: oldtics }; };
 // ---- input → ticcmd (d_net.h ticcmd_t; g_game.c G_BuildTiccmd values)
 const cmd = { forwardmove: 0, sidemove: 0, angleturn: 0, buttons: 0 };
 const keys = {};
-window.addEventListener('keydown', e => { keys[e.code] = true; if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Tab'].includes(e.code)) e.preventDefault(); });
+window.addEventListener('keydown', e => { keys[e.code] = true; if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Tab','PageUp','PageDown'].includes(e.code)) e.preventDefault(); });
 window.addEventListener('keyup',   e => { keys[e.code] = false; });
 // Losing the window (Alt+Tab etc.) swallows the matching keyups — clear all
 // held-key state, including the strafe modifier tracked outside `keys`.
 function releaseAllKeys() {
   for (const k in keys) keys[k] = false;
   strafeOn = false;
+  keyPitchAt = 0;   // DEVIATION free-look: stale timestamp would spike dt on refocus
 }
 window.addEventListener('blur', releaseAllKeys);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllKeys(); });
@@ -353,12 +366,10 @@ const keyQueue = [];
     }
     // pause: vanilla raises BT_SPECIAL|BTS_PAUSE via ticcmd (g_game.c
     // G_BuildTiccmd); browser port has no Pause key reliability, so we toggle
-    // directly here — same effect as the G_Ticker BTS_PAUSE branch.
+    // directly here. Same seam as the debugstrip pause button (setPaused):
+    // tick-level freeze — no G_Ticker / gametic / leveltime / demo consumption.
     if (e.code === 'Pause' || (e.shiftKey && e.code === 'Pause')) {
-      if (gamestate === 'level') {
-        G.paused = !G.paused;
-        if (window.Snd) { G.paused ? Snd.S_PauseSound() : Snd.S_ResumeSound(); }
-      }
+      if (gamestate === 'level') togglePause();
     }
   });
   // keyup events (d_main.c D_ProcessEvents carries both directions; am_map.c
@@ -388,8 +399,47 @@ const keyQueue = [];
 let mousex = 0;
 let mouseSensitivity = 5;        // defaults.h default
 let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
+// DEVIATION (mousewalk): mouse-y movement balance, consumed per tic exactly
+// like mousex. Accumulated ONLY when freelook pitch is not consuming
+// movementY (the handler's freelook branch runs first — freelook overrides).
+let mousey = 0;
+let tradMouseY = false;          // CHEATS mousewalk toggle: off by default (vanilla)
+// DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
+// no pitch input at all; while pointer-locked, movementY drives engine
+// viewpitch (logical rows; + = look up) through R_SetViewPitch, which clamps
+// to the live horizon limit. Gain (tuned 2026-12-13): a CANVAS-INDEPENDENT
+// constant rows-per-px — the same property the X axis has after the
+// accumulation-model revert — scaled by the mouseSensitivity factor (default
+// sens 5 => x1.0). At 0.55 rows/px a one-sided reach (0..+lim = 100 logical
+// rows, horizon walking a full screen) takes ~182px of mouse; the full
+// ±lim traverse ~364px — a comparable wrist distance to a 90-degree
+// horizontal flick (~512px at default sens) while covering two screen
+// heights of look. The old 0.5*clientHeight sweep model made the same
+// traverse take ~400px at an 800px canvas and ~600px+ at 1200px+: flicking
+// up/down degraded on tall canvases.
+// The CHEATS-panel checkbox toggles it; off => movementY ignored and the
+// horizon re-centers (flag is browser-local, like viewpitch itself).
+let freelookEnabled = true;
+const FREELOOK_PITCH_ROWS_PER_PX = 0.55;  // tuning knob: logical rows per mouse px at default sens
+// DEVIATION free-look: KEYBOARD pitch — PageUp/PageDown as held impulses
+// (free-look without a mouse). Rate is wall-clock (logical rows/second x
+// frame dt), so the feel is identical at any fps; the same R_SetViewPitch
+// clamp and the same FREELOOK checkbox gate apply. A stuck key after
+// window blur would drift forever — blur clears the held state.
+const FREELOOK_KEY_PITCH_RATE = 160;   // logical rows per second held
+let keyPitchAt = 0;                    // timestamp of the last applied frame
 window.addEventListener('mousemove', e => {
-  if (document.pointerLockElement === canvas) mousex += e.movementX;
+  if (document.pointerLockElement !== canvas) return;
+  mousex += e.movementX;
+  if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
+    const gain = FREELOOK_PITCH_ROWS_PER_PX * (mouseSensitivity + 5) / 10;
+    // eased: the target moves now; viewpitch glides to it frame by frame
+    R_NudgeViewPitch(-e.movementY * gain);
+  } else if (tradMouseY) {
+    // DEVIATION (mousewalk): freelook OFF + toggle ON => movementY walks.
+    // Never accumulated while freelook is on — that is the override.
+    mousey += e.movementY;
+  }
 });
 canvas.addEventListener('click', () => {
   if (window.Snd) Snd.unlock();              // AudioContext gesture unlock
@@ -594,6 +644,19 @@ function buildTiccmd() {
     }
     mousex = 0;
   }
+  // DEVIATION (mousewalk): mouse y -> forward/backward impulse on the
+  // traditional movement axis. Gospel sensitivity pipeline as mousex
+  // (I_ <<2-style scale, g_game.c:579 trunc) with a gentler <<1 tap so small
+  // nudges crawl instead of saturating the ±MAXPLMOVE clamp, then x2 like
+  // the strafe axis. Mouse UP (movementY<0) = FORWARD. Double-gated
+  // (tradMouseY && !freelookEnabled) — the handler already refuses to
+  // accumulate under freelook; the balance is dropped either way so a flag
+  // flip mid-flick can't stale-jump.
+  if (mousey) {
+    const my = Math.trunc((mousey << 1) * (mouseSensitivity + 5) / 10);
+    if (tradMouseY && !freelookEnabled) fwd -= my * 2;
+    mousey = 0;
+  }
   // vanilla clamps BOTH axes to ±MAXPLMOVE before storing (g_game.c:416-421)
   cmd.forwardmove = Math.max(-MAXPLMOVE, Math.min(MAXPLMOVE, fwd));
   cmd.sidemove = Math.max(-MAXPLMOVE, Math.min(MAXPLMOVE, side));
@@ -635,12 +698,45 @@ function updateDebugStrip() {
   const p = G.player;
   if (!p || !p.mo || !debugEl) return;
   debugEl.textContent =
-    `X:${(p.mo.x>>16)} Y:${(p.mo.y>>16)} Z:${(p.mo.z>>16)}\n` +
+    (G.paused ? '\u23f8 PAUSED — ticks frozen (demo stream held)\n' : '') +
+    `X:${(p.mo.x>>16)} Y:${(p.mo.y>>16)} Z:${(p.mo.z>>16)}  ` +
+    `PITCH:${viewpitch >= 0 ? '+' : ''}${viewpitch.toFixed(0)}\n` +
     `ANG:${((p.mo.angle>>>0)*360/4294967296).toFixed(1)}\u00b0  ` +
     `T:${G.leveltime} (${(G.leveltime/35)|0}s)\n` +
     `KILLS:${p.killcount}/${totalkills||'?'}  ITEMS:${p.itemcount}/${G.totalitems||'?'}  ` +
     `SEC:${p.secretcount}/${G.totalsecret||0}`;
 }
+
+// ---- tick-level pause (debugstrip button + Pause key share this seam) ----
+// DEVIATION from C: C's `paused` (BT_SPECIAL|BTS_PAUSE / menu pause) still
+// runs G_Ticker and counts gametic (d_main.c). This pause instead freezes the
+// ENTIRE tic pipeline in frame() (clock resync — zero backlog), so pausing
+// mid-demo-replay leaves NO trace on the stream: an interrupted run stays
+// bit-comparable to an uninterrupted one (gametic/leveltime/demo_p all held).
+// Render + debug strip keep running. Keys pressed while paused buffer in
+// keyQueue and apply on resume (the Pause key itself is handled directly in
+// the window keydown listener, so toggling works while frozen).
+const pauseBtn = document.getElementById('pausetog');
+function setPaused(on) {
+  if (on && gamestate !== 'level') return;         // same gate as the Pause key
+  if (G.paused === on) return;
+  G.paused = on;
+  if (window.Snd) { on ? Snd.S_PauseSound() : Snd.S_ResumeSound(); }
+  if (pauseBtn) {
+    pauseBtn.classList.toggle('on', on);
+    pauseBtn.textContent = on ? '\u25b6' : '\u23f8';
+    pauseBtn.title = on ? 'resume game (ticks frozen)'
+      : 'pause game — freezes the tic pipeline (leveltime/gametic/demo stream held)';
+  }
+  debugTick = 0;                                   // force an immediate strip refresh
+  updateDebugStrip();
+}
+function togglePause() { setPaused(!G.paused); }
+if (pauseBtn) pauseBtn.addEventListener('click', e => {
+  e.preventDefault(); e.stopPropagation();
+  togglePause();
+});
+window.__togglePause = togglePause;                // CDP/probe hook
 
 // copy icon: clipboard gets the current readout (plus map name for context)
 document.getElementById('copystrip').addEventListener('click', e => {
@@ -705,6 +801,25 @@ function fallbackCopy(text, done) {
     const pl = p();
     pl.cheats ^= CF_NOCLIP;
     pl.message = (pl.cheats & CF_NOCLIP) ? 'No Clipping Mode ON' : 'No Clipping Mode OFF';
+  };
+  // DEVIATION (free-look): CHEATS-section checkbox toggles vertical
+  // mouse-look. Unchecking re-centers the horizon immediately (pitch is
+  // browser-local render state — nothing in the sim depends on it).
+  const flBox = $('ch-freelook');
+  flBox.checked = freelookEnabled;
+  flBox.onchange = () => {
+    freelookEnabled = flBox.checked;
+    if (!freelookEnabled && typeof R_SetViewPitch === 'function') R_SetViewPitch(0);
+  };
+  // DEVIATION (mousewalk): second toggle — with FREELOOK off, mouse up/down
+  // performs the traditional forward/backward movement. FREELOOK pitch
+  // OVERRIDES this when enabled (handler never accumulates mousey then).
+  // Disabling drops any pending balance (no stale jump on re-enable).
+  const tmBox = $('ch-tradmousey');
+  tmBox.checked = tradMouseY;
+  tmBox.onchange = () => {
+    tradMouseY = tmBox.checked;
+    if (!tradMouseY) mousey = 0;
   };
   // idfa / idkfa (st_stuff.c:563-600): armor 200/2, all weapons+ammo (+keys)
   function arsenal(withKeys) {
@@ -1413,6 +1528,12 @@ function frame(now) {
       requestAnimationFrame(frame);
       return;
     }
+    // tick-level pause (deviation — C's paused still runs G_Ticker/gametic,
+    // d_main.c): resync the clock so the tic loop below runs ZERO iterations —
+    // G_Ticker, gametic, leveltime, queued key events and demo consumption are
+    // all held; rendering below continues untouched. No backlog banks across
+    // the pause (same pattern as the wipe resync above).
+    if (G.paused) oldtics = Math.floor(now / TICTIME);
     let newtics = Math.floor(now / TICTIME);
     // No catch-up clamp: vanilla TryRunTics (d_net.c:668-676) runs ALL
     // elapsed tics (counts = availabletics, min 1) — never drops sim time,

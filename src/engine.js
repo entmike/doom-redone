@@ -437,7 +437,13 @@ function P_UnsetThingPosition(mobj) {
         else if (mobj._blkIdx >= 0) blocklinks[mobj._blkIdx] = mobj.bnext;
         else if (mobj._blkIdx === -1) thingHeadNode.bnext = mobj.bnext;
     }
-    mobj.snext = mobj.sprev = mobj.bnext = mobj.bprev = null;
+    // TREE FIDELITY (p_maputl.c P_UnsetThingPosition): a removed thing's OWN
+    // snext/sprev/bnext/bprev are NOT cleared. P_BlockThingsIterator captures
+    // bnext after func, so a thing removed mid-iteration (item pickup) must
+    // not break the walk — DEMO2 tick 230: the solid corpse behind a picked-up
+    // drop was silently skipped when bnext was nulled here, letting the player
+    // escape the blocking hit; the tree (linuxdoom-1.10) blocks. Engine-only
+    // bookkeeping fields are still reset (no tree analogues).
     mobj._secList = null; mobj._blkIdx = undefined;
 }
 // p_map.c P_SetThingPosition — link into blockmap cell + sector thinglist
@@ -489,6 +495,12 @@ function name8(bytes, off) {
 }
 
 function loadMap(jsonObj) {
+    // DEVIATION free-look: every level load (new game, warp, next-level,
+    // hot WAD swap, demo start) re-centers the horizon. Pitch is browser-
+    // local render state — never in a ticcmd, never in a savegame.
+    viewpitch = 0;
+    pitchRowsApplied = null;
+    pitchSway = 0;          // sway resets with it (rest == exact pin)
     R_InitData();
     R_InitColormaps();
     R_InitTranslationTables();
@@ -803,11 +815,17 @@ function P_BlockLinesIterator(x, y, func) {
     var offset = y * bmapwidth + x;
     // C: offset = *(blockmap+offset) with blockmap = blockmaplump+4, i.e. the
     // table entry (absolute index into blockmaplump) read at lump[4+cell].
-    // This map's BLOCKMAP lists are [count id0 id1 ... -1] (gen_map.py);
-    // vanilla lists have no count word, so skip one short to reproduce
-    // p_maputl.c's iteration: for (list = ...; *list != -1; list++)
-    //     ld = &lines[*list];
-    offset = blockmaplump[4 + offset] + 1;
+    // VERIFIED QUIRK — do not "fix": every cell list in the retail DOOM1.WAD
+    // v1.9 shareware (sha256 1d7d43be...cac771, hash-verified canonical) begins
+    // with word 0, and vanilla engines read that 0 as line id 0 — a candidate
+    // in EVERY cell. The infinite-line side tests in PIT_AddLineIntercepts make
+    // it mostly harmless, but it provably flips marginal outcomes (DEMO1 tic 599
+    // wall-slide, tic 805 kill — choco/prboom/linuxdoom-1.10 all agree). The
+    // reference tree is gospel, so the word is read verbatim, never skipped.
+    // (An earlier "+1 to skip a gen_map count word" here was based on a false
+    // premise: wads/doom1.wad is retail, not gen_map output. gen_map.py now
+    // writes vanilla lists too.)
+    offset = blockmaplump[4 + offset];
     for (var p = offset; blockmaplump[p] !== -1; p++) {
         var ld = linedefs[blockmaplump[p]];
         if (ld.validcount === validcount) continue;
@@ -1068,6 +1086,27 @@ var ylookup = new Int32Array(SCREENHEIGHT);
 var columnofs = new Int32Array(SCREENWIDTH);
 var viewwindowx = 0, viewwindowy = 0;
 var scaledviewwidth = 0, viewheight = 0, viewwidth = 0, detailshift = 0;
+// DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
+// NO pitch — the camera is a fixed horizon. viewpitch is browser-local render
+// state in LOGICAL rows (+ = look UP, image slides DOWN): R_UpdatePitch folds
+// it into the THREE anchors that place everything vertical — centery/
+// centeryfrac (wall + sprite projection and column texture sampling) and the
+// yslope horizon (floor/ceiling plane distance). That is a pure off-axis
+// shift of the vanilla projection, not a rotation. Never touches ticcmds:
+// demos, netplay, RNG order and saves are untouched. main.js resets it on
+// every level load.
+var viewpitch = 0;
+var centeryBase = 0, centeryfracBase = 0, yslopeNumBase = 0;
+var pitchRowsApplied = null;      // physical rows folded in; null = (re)apply
+// DEVIATION free-look (weapon sway): the pin correction in R_DrawPSprite
+// eases toward pitchRowsApplied instead of snapping, so a fast flick leaves
+// the gun trailing a few rows and it catches up in ~100ms (weight, not
+// glass). At REST pitchSway === pitchRowsApplied EXACTLY (snap below the
+// epsilon), so the pinned-frame gates and the pitch-0 A/B stay byte-exact.
+// K is per RENDERED frame (SetupFrame rate), not per tic.
+var pitchSway = 0;
+var FREELOOK_SWAY_K = 0.25;        // ease fraction per frame
+var FREELOOK_SWAY_MAXLAG = 8;      // max on-screen droop, LOGICAL rows (x SCALE)
 var setblocks = 11, setdetail = 0, setsizeneeded = true;
 var centerx = 0, centery = 0, centerxfrac = 0, centeryfrac = 0, projection = 0;
 var framecount = 0;
@@ -1137,6 +1176,12 @@ function R_ExecuteSetViewSize() {
     centerx = viewwidth / 2 | 0;
     centerxfrac = centerx << FRACBITS;
     centeryfrac = centery << FRACBITS;
+    // DEVIATION free-look: remember the VANILLA anchors (no pitch folded in)
+    // so R_UpdatePitch can shift/unshift without drift; any geometry change
+    // marks the applied pitch stale so it re-folds against the new base.
+    centeryBase = centery; centeryfracBase = centeryfrac;
+    yslopeNumBase = (viewwidth << detailshift) / 2 * FRACUNIT;
+    pitchRowsApplied = null;
     projection = centerxfrac;
     colfunc = basecolfunc = detailshift ? R_DrawColumnLow : R_DrawColumn;
     fuzzcolfunc = R_DrawFuzzColumn;    // 1.10: NO fuzz-low variant
@@ -1150,7 +1195,7 @@ function R_ExecuteSetViewSize() {
     for (i = 0; i < viewheight; i++) {
         dy = (((i - viewheight / 2) << FRACBITS) + FRACUNIT / 2) | 0;
         dy = dy < 0 ? -dy : dy;
-        yslope[i] = FixedDiv((viewwidth << detailshift) / 2 * FRACUNIT, dy);
+        yslope[i] = FixedDiv(yslopeNumBase, dy);   // == (viewwidth<<detailshift)/2*FRACUNIT
     }
     for (i = 0; i < viewwidth; i++) {
         cosadj = finecosine[xtoviewangle[i] >>> ANGLETOFINESHIFT];
@@ -1341,6 +1386,82 @@ function R_InitTextureMapping() {
 // `colormaps` (table 0 = bright full map? NO — table 32 is the fullbright
 // map in COLORMAP lump order: 0..31 shades, 32 inverse? see r_data note);
 // we follow the WAD convention ASSETS.colormaps ships: 32 = fullbright.
+// DEVIATION free-look: fold viewpitch (LOGICAL rows, + = look up) into the
+// render geometry. The shift in PHYSICAL rows is round(pitch * RENDER_SCALE),
+// so the same visual angle results at every render scale; it is clamped so
+// the horizon never leaves the view (|rows| <= viewheight/2). Called every
+// frame from R_SetupFrame; the yslope rebuild only runs when the applied rows
+// actually change. At pitch 0 this reproduces the vanilla anchors and table
+// EXACTLY (same formulas R_ExecuteSetViewSize built them with).
+function R_UpdatePitch() {
+    // flick easing: glide viewpitch toward the mouse-driven target, snapping
+    // within the epsilon (exact at rest); runs once per rendered frame.
+    if (viewpitch !== viewpitchTarget) {
+        var d = viewpitchTarget - viewpitch;
+        viewpitch = (d > -FREELOOK_PITCH_SNAP_EPS && d < FREELOOK_PITCH_SNAP_EPS)
+            ? viewpitchTarget : viewpitch + d * FREELOOK_PITCH_EASE_K;
+    }
+    var p = +viewpitch;
+    if (!isFinite(p)) p = 0;
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;   // logical-row clamp
+    if (p > lim) p = lim; else if (p < -lim) p = -lim;
+    var rows = Math.round(p * RENDER_SCALE) | 0;     // physical rows
+    if (rows === pitchRowsApplied) return;
+    pitchRowsApplied = rows;
+    centery = centeryBase + rows;
+    centeryfrac = centery << FRACBITS;
+    var horizon = (viewheight / 2) + rows;           // physical horizon row
+    for (var i = 0; i < viewheight; i++) {
+        var dy = (((i - horizon) << FRACBITS) + FRACUNIT / 2) | 0;
+        dy = dy < 0 ? -dy : dy;
+        yslope[i] = FixedDiv(yslopeNumBase, dy);
+    }
+}
+
+// DEVIATION free-look (weapon sway): ease the pin target one frame toward
+// the applied rows. The lag (rows - sway) IS the gun's on-screen droop (an
+// incomplete pin cancellation, see R_DrawPSprite), capped there at
+// FREELOOK_SWAY_MAXLAG*RENDER_SCALE physical rows so a giant flick can never
+// throw the gun off-screen. Snaps to the target within a quarter row so held
+// pitches are pixel-exact at rest.
+function R_UpdateSway() {
+    if (pitchRowsApplied === null) { pitchSway = 0; return; }
+    var d = pitchRowsApplied - pitchSway;
+    pitchSway = (d > -0.25 && d < 0.25) ? pitchRowsApplied
+             : pitchSway + d * FREELOOK_SWAY_K;
+}
+
+// DEVIATION free-look flick smoothing (tuned 2026-12-13): the mouse moves
+// viewpitchTarget via R_NudgeViewPitch and R_UpdatePitch eases viewpitch
+// toward it once per RENDERED frame, so a fast flick glides instead of
+// snapping to its final rows. K is per rendered frame (rAF rate), like
+// FREELOOK_SWAY_K: 0.4 at 60fps ≈ 95% of a step within ~7 frames (~110ms)
+// — fluid, not laggy. EPS snaps the last sub-pixel fraction so held/rest
+// pitch is EXACT. Clamping lives on both seams (a runaway past the render
+// clamp would feel dead until the excess is re-crossed).
+var viewpitchTarget = 0;
+var FREELOOK_PITCH_EASE_K = 0.4;      // ease fraction per rendered frame
+var FREELOOK_PITCH_SNAP_EPS = 0.3;    // snap-to-target, LOGICAL rows (sub-pixel)
+
+// Exact seam (unit tests, keypitch, loadMap/toggle reset): display AND
+// target agree at p — the ease is a no-op until the mouse moves the target.
+function R_SetViewPitch(p) {
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;
+    p = +p;
+    if (!isFinite(p)) p = 0;
+    viewpitch = p > lim ? lim : (p < -lim ? -lim : p);
+    viewpitchTarget = viewpitch;
+}
+
+// Mouse-input seam: moves ONLY the eased target (clamped like the exact
+// seam); R_UpdatePitch glides viewpitch toward it frame by frame.
+function R_NudgeViewPitch(dp) {
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;
+    var t = viewpitchTarget + (+dp || 0);
+    if (!isFinite(t)) t = 0;
+    viewpitchTarget = t > lim ? lim : (t < -lim ? -lim : t);
+}
+
 function R_SetupFrame(player) {
     var i;
     // Adapter: ARCHITECTURE's synthetic viewplayer carries x/y/angle on the
@@ -1356,6 +1477,8 @@ function R_SetupFrame(player) {
     viewangle = (((player.mo && player.mo.angle !== undefined ? player.mo.angle : player.angle) >>> 0) + viewangleoffset) >>> 0;
     extralight = player.extralight | 0;
     viewz = player.viewz;
+    R_UpdatePitch();     // DEVIATION free-look (exact no-op while pitch is 0)
+    R_UpdateSway();      // DEVIATION free-look: weapon-sway ease (runs every frame)
     viewsin = finesine[viewangle >>> ANGLETOFINESHIFT];
     viewcos = finecosine[viewangle >>> ANGLETOFINESHIFT];
     if (player.fixedcolormap) {
@@ -1421,6 +1544,37 @@ function R_DrawColumnLow() {
         var px = PIX_LUT[(cm + (src[off + ((frac >> FRACBITS) & 127)] & 0xff)) >>> 0];
         viewbuffer[dest2] = px; viewbuffer[dest] = px;
         dest += RW; dest2 += RW;
+        frac = (frac + fracstep) | 0;
+    } while (count--);
+}
+
+// DEVIATION free-look: sky variant of R_DrawColumn. Vanilla masks the
+// texture row with &127 (the 128-wide wall quirk); for the SKY panorama
+// that WRAPS the 128-row column vertically once free-look pitch pushes
+// negative texture rows on-screen (looking up: frac row = y - pitch < 0),
+// tiling the sky with repeated bands. Here NEGATIVE rows clamp to row 0
+// (edge-replicate: the zenith reads as stretched top-row color, no seam),
+// while rows >= 0 keep the vanilla &127 wrap EXACTLY — so pitch-0 sky is
+// byte-identical to R_DrawColumn (frac is never negative at pitch 0).
+// Handles detailshift pair-writes like R_DrawColumnLow (the sky branch
+// used to ride colfunc(), which is the LOW variant in blocky mode).
+function R_DrawColumnSky() {
+    var count = dc_yh - dc_yl;
+    if (count < 0 || count >= RH) return;
+    var fracstep = dc_iscale;
+    var frac = (dc_texturemid + (dc_yl - centery) * fracstep) | 0;
+    var src = dc_source, off = dc_srcoff, cm = dc_colormap;
+    var dx = detailshift ? dc_x << 1 : dc_x;
+    var dest = ylookup[dc_yl] + columnofs[dx];
+    var dest2 = detailshift ? ylookup[dc_yl] + columnofs[dx + 1] : -1;
+    do {
+        var t = frac >> FRACBITS;
+        if (t < 0) t = 0; else t &= 127;
+        var px = PIX_LUT[(cm + (src[off + t] & 0xff)) >>> 0];
+        viewbuffer[dest] = px;
+        if (detailshift) viewbuffer[dest2] = px;
+        dest += RW;
+        if (detailshift) dest2 += RW;
         frac = (frac + fracstep) | 0;
     } while (count--);
 }
@@ -1726,7 +1880,7 @@ function R_DrawPlanes() {
                     dc_x = x;
                     var c = R_GetColumn(skytexture, angle);
                     dc_source = c[0]; dc_srcoff = c[1];
-                    colfunc();
+                    R_DrawColumnSky();   // DEVIATION free-look: clamped sky rows
                 }
             }
             continue;
@@ -2771,6 +2925,25 @@ function R_DrawPSprite(psp) {
     vis.mobjflags = 0;
     vis.texturemid = ((BASEYCENTER << FRACBITS) + FRACUNIT / 2 -
         (psp.sy - spritetopoffset[lump])) | 0;
+    // DEVIATION free-look (ZDoom-style pin + sway): R_DrawVisSprite anchors
+    // the top row at centeryfrac, which R_UpdatePitch shifts with the view —
+    // a welded gun would slide up/off-screen at full look-down/up. Adding the
+    // pitch offset BACK (rows*FRACUNIT/RENDER_SCALE == the centeryfrac delta
+    // expressed in yscale units, yscale == pspritescale<<detailshift ==
+    // FU*RENDER_SCALE) cancels it exactly, so the weapon stays pinned to the
+    // bottom of the screen while the world tilts. World sprites keep
+    // translating with the view (R_ProjectSprite untouched); only psprites
+    // pin. At pitch 0 the correction is +0 — byte-identical to vanilla.
+    // SWAY (DEVIATION): the correction uses the EASED pin target instead of
+    // the raw rows — the residual lag (rows - sway, clamped to
+    // ±FREELOOK_SWAY_MAXLAG*RENDER_SCALE physical rows) is exactly how far
+    // the gun trails its pinned position during a flick; at rest lag is 0 and
+    // this reduces to the raw pinned correction, bit for bit.
+    var lag = pitchRowsApplied - pitchSway;
+    var maxLag = FREELOOK_SWAY_MAXLAG * RENDER_SCALE;
+    if (lag > maxLag) lag = maxLag; else if (lag < -maxLag) lag = -maxLag;
+    vis.texturemid = (vis.texturemid +
+        (((pitchRowsApplied - lag) * FRACUNIT / RENDER_SCALE) | 0)) | 0;
     vis.x1 = x1 < 0 ? 0 : x1;
     vis.x2 = x2 >= viewwidth ? viewwidth - 1 : x2;
     vis.scale = (pspritescale << detailshift) | 0;
