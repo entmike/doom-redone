@@ -448,8 +448,8 @@ check('game.js never references viewpitch (ticcmd/demo purity)', !gameSrc.includ
 const saveSrc = fs.readFileSync(path.join(root, 'src/p_saveg.js'), 'utf8');
 check('p_saveg.js never references viewpitch (saves untouched)', !saveSrc.includes('viewpitch'));
 const mainSrc = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
-check('main.js wires movementY through R_SetViewPitch',
-  /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)/.test(mainSrc));
+check('main.js wires movementY through R_NudgeViewPitch (eased target)',
+  /R_NudgeViewPitch\(-e\.movementY \* gain\)/.test(mainSrc));
 check('main.js: freelook toggle flag + ch-freelook wiring + PITCH readout',
   /let freelookEnabled = true;/.test(mainSrc) && /ch-freelook/.test(mainSrc) && /PITCH:/.test(mainSrc));
 check('main.js: keyboard pitch wiring (PageUp/Down held, dt-scaled, blur-safe, scroll-swallowed)',
@@ -461,7 +461,7 @@ check('main.js: keyboard pitch wiring (PageUp/Down held, dt-scaled, blur-safe, s
 // IS the override), consumption double-gated and balance-zeroed every tic.
 check('main.js: mousewalk wiring (freelook-first handler, gated consume, checkbox)',
   /let tradMouseY = false;/.test(mainSrc) &&
-  /R_SetViewPitch\(viewpitch - e\.movementY \* gain\)[\s\S]{0,220}\} else if \(tradMouseY\) \{[\s\S]{0,160}mousey \+= e\.movementY;/.test(mainSrc) &&
+  /R_NudgeViewPitch\(-e\.movementY \* gain\)[\s\S]{0,220}\} else if \(tradMouseY\) \{[\s\S]{0,160}mousey \+= e\.movementY;/.test(mainSrc) &&
   /if \(tradMouseY && !freelookEnabled\) fwd -= my \* 2;\s*\n\s*mousey = 0;/.test(mainSrc) &&
   /ch-tradmousey/.test(mainSrc));
 const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');

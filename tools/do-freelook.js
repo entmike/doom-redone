@@ -3,8 +3,9 @@
 // pointer lock, and drives the port's mousemove handler with synthetic
 // movementY/movementX events (movementX/Y are prototype getters — shadowed
 // per-instance with defineProperty). Asserts the input seam end-to-end:
-//   - movementY shifts viewpitch by the documented gain (canvas-relative,
-//     sensitivity-scaled) and centery folds by exactly round(pitch*scale)
+//   - movementY nudges the eased pitch target (tuned constant rows/px x
+//     sensitivity); viewpitch glides to it per rendered frame; centery folds
+//     by exactly round(pitch*scale)
 //   - the accumulator clamps at +/-lim both directions
 //   - movementX turning still works through the restructured handler
 //   - zero page exceptions, clean #hud error strip
@@ -96,7 +97,7 @@ function ok(name, cond, extra) {
   const lim = Math.floor(st.vh / st.rs / 2);
   const limPhys = lim * st.rs;   // sway compares PHYSICAL rows: lim*RENDER_SCALE
   // mouse UP 60px -> look up -> pitch +60*gain
-  await move(0, -60); await sleep(250);
+  await move(0, -60); await sleep(900);
   const expUp = Math.min(lim, 60 * gain);
   st = await state();
   ok(`movementY -60 -> viewpitch ${expUp.toFixed(2)} (gain ${gain.toFixed(3)} rows/px)`,
@@ -104,11 +105,11 @@ function ok(name, cond, extra) {
   ok('centery folded by round(pitch*RENDER_SCALE)', st.dy === Math.round(st.vp * st.rs), st);
 
   // hard up -> clamp at +lim; hard down -> clamp at -lim
-  await move(0, -5000); await sleep(200);
+  await move(0, -5000); await sleep(1100);
   st = await state();
   ok(`movementY -5000 clamps at +${lim}`, st.vp === lim && st.dy === Math.round(lim * st.rs), st);
   await shot('up');
-  await move(0, 20000); await sleep(200);
+  await move(0, 20000); await sleep(1100);
   st = await state();
   ok(`movementY +20000 clamps at -${lim}`, st.vp === -lim && st.dy === -Math.round(lim * st.rs), st);
   await shot('down');
@@ -141,7 +142,7 @@ function ok(name, cond, extra) {
   // back on => input works again
   await ev(`var b=document.getElementById('ch-freelook');
     b.checked=true; b.dispatchEvent(new Event('change')); b.checked`);
-  await move(0, -60); await sleep(250);
+  await move(0, -60); await sleep(900);
   st = await state();
   ok('freelook ON again: movementY works', Math.abs(st.vp - Math.min(lim, 60 * gain)) < 0.01, st);
   await ev(`R_SetViewPitch(0); 'ok'`); await sleep(150);

@@ -433,7 +433,8 @@ window.addEventListener('mousemove', e => {
   mousex += e.movementX;
   if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
     const gain = FREELOOK_PITCH_ROWS_PER_PX * (mouseSensitivity + 5) / 10;
-    R_SetViewPitch(viewpitch - e.movementY * gain);
+    // eased: the target moves now; viewpitch glides to it frame by frame
+    R_NudgeViewPitch(-e.movementY * gain);
   } else if (tradMouseY) {
     // DEVIATION (mousewalk): freelook OFF + toggle ON => movementY walks.
     // Never accumulated while freelook is on — that is the override.

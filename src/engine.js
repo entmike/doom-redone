@@ -1394,6 +1394,13 @@ function R_InitTextureMapping() {
 // actually change. At pitch 0 this reproduces the vanilla anchors and table
 // EXACTLY (same formulas R_ExecuteSetViewSize built them with).
 function R_UpdatePitch() {
+    // flick easing: glide viewpitch toward the mouse-driven target, snapping
+    // within the epsilon (exact at rest); runs once per rendered frame.
+    if (viewpitch !== viewpitchTarget) {
+        var d = viewpitchTarget - viewpitch;
+        viewpitch = (d > -FREELOOK_PITCH_SNAP_EPS && d < FREELOOK_PITCH_SNAP_EPS)
+            ? viewpitchTarget : viewpitch + d * FREELOOK_PITCH_EASE_K;
+    }
     var p = +viewpitch;
     if (!isFinite(p)) p = 0;
     var lim = (viewheight / RENDER_SCALE / 2) | 0;   // logical-row clamp
@@ -1424,14 +1431,35 @@ function R_UpdateSway() {
              : pitchSway + d * FREELOOK_SWAY_K;
 }
 
-// DEVIATION free-look input seam (main.js mousemove): clamps the accumulator
-// to the live horizon limit so it cannot run away past the render clamp
-// (clamp-and-reverse would otherwise feel dead until the excess is re-crossed).
+// DEVIATION free-look flick smoothing (tuned 2026-12-13): the mouse moves
+// viewpitchTarget via R_NudgeViewPitch and R_UpdatePitch eases viewpitch
+// toward it once per RENDERED frame, so a fast flick glides instead of
+// snapping to its final rows. K is per rendered frame (rAF rate), like
+// FREELOOK_SWAY_K: 0.4 at 60fps ≈ 95% of a step within ~7 frames (~110ms)
+// — fluid, not laggy. EPS snaps the last sub-pixel fraction so held/rest
+// pitch is EXACT. Clamping lives on both seams (a runaway past the render
+// clamp would feel dead until the excess is re-crossed).
+var viewpitchTarget = 0;
+var FREELOOK_PITCH_EASE_K = 0.4;      // ease fraction per rendered frame
+var FREELOOK_PITCH_SNAP_EPS = 0.3;    // snap-to-target, LOGICAL rows (sub-pixel)
+
+// Exact seam (unit tests, keypitch, loadMap/toggle reset): display AND
+// target agree at p — the ease is a no-op until the mouse moves the target.
 function R_SetViewPitch(p) {
     var lim = (viewheight / RENDER_SCALE / 2) | 0;
     p = +p;
     if (!isFinite(p)) p = 0;
     viewpitch = p > lim ? lim : (p < -lim ? -lim : p);
+    viewpitchTarget = viewpitch;
+}
+
+// Mouse-input seam: moves ONLY the eased target (clamped like the exact
+// seam); R_UpdatePitch glides viewpitch toward it frame by frame.
+function R_NudgeViewPitch(dp) {
+    var lim = (viewheight / RENDER_SCALE / 2) | 0;
+    var t = viewpitchTarget + (+dp || 0);
+    if (!isFinite(t)) t = 0;
+    viewpitchTarget = t > lim ? lim : (t < -lim ? -lim : t);
 }
 
 function R_SetupFrame(player) {
