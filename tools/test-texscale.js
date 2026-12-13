@@ -45,24 +45,21 @@ ck(S(`setTexScale(7) === false && setTexScale(-2) === false && TEX_SCALE_MODE ==
 ck(S(`setTexScale(2) === true && setTexScale(0) === true && TEX_SCALE_MODE === 0 && setTexScale(0) === false`),
   'modes 2/0 cycle cleanly');
 
-// --- 4. dispatch: wall mode-aware; colfunc/basecolfunc (masked+sprite path) pristine
+// --- 4. dispatch: wall + span mode-aware; colfunc/basecolfunc (masked+sprite path) pristine
 ck(S(`setTexScale(2); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-      wallcolfunc === R_DrawColumnSmooth && colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
-  'mode 2: wallcolfunc===Smooth; colfunc/basecolfunc untouched (masked/sprite stay unfiltered)');
+      wallcolfunc === R_DrawColumnSmooth && spanfunc === R_DrawSpanSmooth &&
+      colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
+  'mode 2: wallcolfunc===Smooth, spanfunc===Smooth; colfunc/basecolfunc untouched');
 ck(S(`setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-      wallcolfunc === R_DrawColumnMip && colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
-  'mode 1: wallcolfunc===Mip; colfunc/basecolfunc untouched');
-ck(S(`texMips && texMipStrides && texMips.length === numtextures &&
-      texMips.every(function(ch, i){ return ch[0] === texturepix[i]; }) &&
-      texMipStrides.every(function(st){ for (var k = 1; k < st.length; k++) if (st[k] !== ((st[k-1] >> 1) || 1)) return false; return true; })`),
-  'chain per texture: L0 === texturepix (no copy), strides halve with ||1 floor');
-ck(S(`flatMips && flatMipStrides && flatMips.length === numflats &&
-      flatMips.every(function(ch, i){ return ch[0] === flatpix[i]; }) &&
-      flatMipStrides.every(function(st){ for (var k = 1; k < st.length; k++) if (st[k] !== ((st[k-1] >> 1) || 1)) return false; return true; })`),
-  'flat chains per flat: L0 === flatpix (no copy), strides halve');
+      wallcolfunc === R_DrawColumnMip && spanfunc === R_DrawSpanMip &&
+      colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
+  'mode 1: wallcolfunc===Mip, spanfunc===Mip; colfunc/basecolfunc untouched');
+ck(!/texMips|flatMips|texBuildMips|mipHalf|flatHalf|ds_flatid|MipStrides/.test(
+    fs.readFileSync(path.join(root, 'src/engine.js'), 'utf8')),
+  'engine: no mip-chain machinery (box filter is cache-free by design)');
 ck(S(`setTexScale(0); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-      wallcolfunc === R_DrawColumn && colfunc === R_DrawColumn`),
-  'mode 0: wallcolfunc===R_DrawColumn (byte-identical default path)');
+      wallcolfunc === R_DrawColumn && spanfunc === R_DrawSpan && colfunc === R_DrawColumn`),
+  'mode 0: wallcolfunc===R_DrawColumn, spanfunc===R_DrawSpan (byte-identical default)');
 
 // --- 5. SMOOTH wall drawer unit (synthetic column; dc_iscale=0 => every pixel shares one frac)
 // cm = table 16 — NON-ZERO: cm=0 makes (cm+idx)&0xff ≡ cm+idx and would hide
@@ -118,91 +115,110 @@ ck(U.smoothFU.every(p => p === blend(U.c0, U.c01, 0x4000)),
 ck(U.smoothFW.every(p => p === blend(blend(U.c0, U.c01, 0x4000), blend(U.c1, U.c11, 0x4000), 0x8000)),
   'fu=0x4000,w=0x8000: full bilinear = per-row h-blend, then v-blend (hand-computed)');
 
-// --- 5b. MIPMAP: pure box-average + lod-0 column identity vs the vanilla drawer
-const HP = S(`(function(){
-  var p = new Uint8Array(16); for (var i = 0; i < 16; i++) p[i] = i;
-  return Array.from(mipHalf(p, 4, 4)).join(',');
-})()`);
-ck(HP === '2,4,10,12', 'mipHalf 4x4 gradient -> 2x2 box averages (got ' + HP + ')');
-const M = JSON.parse(S(`(function(){
+// --- 5b. MIPMAP box-filter units — hand-computed RGB area averages at
+// cm = table 16 (NON-ZERO; see section 5 note). Wall box: synthetic 4x4
+// texture (texturewidth/stride/pix temporarily overridden, restored after):
+// column-major blob, col c rows 0..3 hold values 4c+1..4c+4.
+const BX = JSON.parse(S(`(function(){
   var tid = -1;
   for (var t = 0; t < numtextures; t++) if (texturestride[t] >= 16) { tid = t; break; }
+  var sv = { w: texturewidth[tid], s: texturestride[tid], p: texturepix[tid] };
+  texturewidth[tid] = 4; texturestride[tid] = 4;
+  var blob = new Uint8Array(16);
+  for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) blob[c * 4 + r] = c * 4 + r + 1;
+  texturepix[tid] = blob;
   setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-  dc_x = 5; dc_yl = 10; dc_yh = 13; dc_iscale = FRACUNIT >> 2;   // < FRACUNIT => lod 0
-  dc_texid = tid; dc_source = texturepix[tid]; dc_srcoff = 4 * texturestride[tid];
-  dc_colormap = 16 << 8; dc_translation = null;    // NON-ZERO cm (see section 5 note)
-  dc_texturemid = ((8 << 16) + ((centery - 10) * (FRACUNIT >> 2))) | 0;  // v lands on 8
-  var a = [], b = [];
-  for (var i = 0; i < 4; i++) { R_DrawColumn(); a.push(viewbuffer[ylookup[10+i] + columnofs[5]] >>> 0); }
-  for (var j = 0; j < 4; j++) { R_DrawColumnMip(); b.push(viewbuffer[ylookup[10+j] + columnofs[5]] >>> 0); }
+  var cm = 16 << 8;
+  function drawOne(iscale, vstart, texid, srcoff) {
+    dc_x = 5; dc_yl = 10; dc_yh = 10;                 // single pixel
+    dc_iscale = iscale; dc_texid = texid;
+    dc_source = blob; dc_srcoff = srcoff; dc_colormap = cm; dc_translation = null;
+    dc_texturemid = ((vstart << 16) + ((centery - 10) * iscale)) | 0;  // frac(yl) = vstart<<16
+    R_DrawColumnMip();
+    return viewbuffer[ylookup[10] + columnofs[5]] >>> 0;
+  }
+  function luts(arr) { return arr.map(function(i){ return PIX_LUT[cm + (i & 0xff)] >>> 0; }); }
+  var out = {
+    a: drawOne(3 * FRACUNIT, 1, tid, 0),               // 2x2 box: rows 1-2, cols 0-1
+    b: drawOne(3 * FRACUNIT, 3, tid, 0),               // 2x2 with v-wrap (rows 3,0)
+    c: drawOne(5 * FRACUNIT, 0, tid, 12),              // 4x4 with u-wrap (cols 3,0,1,2)
+    d: drawOne(FRACUNIT, 0, tid, 0),                   // step<F: vanilla passthrough
+    e: drawOne(9 * FRACUNIT, 0, tid, 0),               // step>=8F: vanilla passthrough
+    f: drawOne(3 * FRACUNIT, 1, -1, 0)                 // dc_texid<0: vanilla fallback
+  };
+  out.lutA = luts([2, 3, 6, 7]);
+  out.lutB = luts([4, 1, 8, 5]);
+  out.lutC = luts([4, 1, 2, 3, 8, 5, 6, 7, 12, 9, 10, 11, 16, 13, 14, 15]);
+  out.lutD = luts([1]);
+  out.lutF = luts([2]);
+  texturewidth[tid] = sv.w; texturestride[tid] = sv.s; texturepix[tid] = sv.p;
   setTexScale(0);
-  return JSON.stringify({ tid: tid, a: a, b: b, lv: (texMips && texMips[tid]) ? texMips[tid].length : 0 });
+  return JSON.stringify(out);
 })()`));
-ck(M.tid >= 0 && M.a.every(function(p, i) { return p === M.b[i]; }),
-  'MIP drawer at lod 0 === vanilla drawer (column identity, tex ' + M.tid + ')');
-ck(M.lv >= 1, 'chain has levels for the tested texture (' + M.lv + ')');
+function rgbAvg(cols) {                 // independent re-implementation of the drawer's rounding average
+  let r = 0, g = 0, b = 0;
+  for (const c of cols) { r += c & 0xff; g += (c >> 8) & 0xff; b += (c >> 16) & 0xff; }
+  const sh = cols.length === 4 ? 2 : 4, half = cols.length >> 1;
+  return (0xff000000 | (((b + half) >> sh & 0xff) << 16) | (((g + half) >> sh & 0xff) << 8) | ((r + half) >> sh & 0xff)) >>> 0;
+}
+ck(BX.a === rgbAvg(BX.lutA), 'MIP wall 2x2 box = hand-computed RGB average of 4 LUT taps');
+ck(BX.b === rgbAvg(BX.lutB), 'MIP wall 2x2 box wraps v at texturestride (rows 3,0)');
+ck(BX.c === rgbAvg(BX.lutC), 'MIP wall 4x4 box wraps u at texturewidth (cols 3,0,1,2)');
+ck(BX.d === BX.lutD[0] && BX.e === BX.lutD[0] && BX.f === BX.lutF[0],
+  'MIP passbands (step<F, step>=8F) + dc_texid=-1 === vanilla column (never skips)');
 
-// --- 5b2. MIP robustness (user-reported: black walls after level loads) —
-// loadMap() nulls the caches via R_InitData per transition; mode 1 must
-// rebuild synchronously and NEVER skip a column (holes = black walls).
-const RB = JSON.parse(S(`(function(){
+// Span box: synthetic 4096 gradient flat, hand-computed taps, &63 wraps,
+// and the >=8F vanilla identity (grazing-horizon solid-band regression).
+const SB = JSON.parse(S(`(function(){
   setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-  var tid = -1;
-  for (var t = 0; t < numtextures; t++) if (texturestride[t] >= 16) { tid = t; break; }
-  dc_x = 5; dc_yl = 10; dc_yh = 13; dc_iscale = 0;
-  dc_source = texturepix[tid]; dc_srcoff = 0; dc_texid = tid;
-  dc_colormap = 16 << 8; dc_translation = null;
-  dc_texturemid = 8 << 16;                       // iscale 0 => v = 8 every pixel
-  function grab(){ var a = []; for (var i = 0; i < 4; i++) a.push(viewbuffer[ylookup[10+i] + columnofs[5]] >>> 0); return a; }
-  R_DrawColumn(); var vanilla = grab();
-  texMips = null;                                 // simulate mid-mode loadMap nulling
-  R_DrawColumnMip(); var healed = grab();         // must self-heal to identical pixels
-  var rebuilt = !!(texMips && texMips.length === numtextures);
-  dc_texid = -1;                                  // unknown-texid path: vanilla fallback
-  R_DrawColumnMip(); var fallback = grab();
-  dc_texid = tid;
-  var initRebuild = (function(){ texMips = null; R_InitData();
-    var y = !!(texMips && texMips.length === numtextures && flatMips); setTexScale(0); return y; })();
-  return JSON.stringify({ vanilla: vanilla, healed: healed, fallback: fallback,
-    rebuilt: rebuilt, initRebuild: initRebuild });
+  var src2 = new Uint8Array(4096);
+  for (var y = 0; y < 64; y++) for (var x = 0; x < 64; x++) src2[y*64+x] = (x*7 + y*13) & 0xff;
+  var cm = 16 << 8, out = { lut1: [], lut1w: [], lut16: [], v: {} };
+  function drawSpan(xfrac, yfrac, xstep, ystep, fn) {
+    ds_x1 = 10; ds_x2 = 11; ds_y = 20; ds_colormap = cm;
+    ds_xfrac = xfrac; ds_yfrac = yfrac; ds_xstep = xstep; ds_ystep = ystep;
+    ds_source = src2;
+    fn();
+    return viewbuffer[ylookup[20] + columnofs[10]] >>> 0;
+  }
+  out.v.l1 = drawSpan(10 << 16, 12 << 16, 3 * FRACUNIT, 3 * FRACUNIT, R_DrawSpanMip);
+  out.lut1 = [src2[12*64+10], src2[12*64+11], src2[13*64+10], src2[13*64+11]]
+    .map(function(i){ return PIX_LUT[cm + (i & 0xff)] >>> 0; });
+  out.v.l1w = drawSpan(63 << 16, 63 << 16, 3 * FRACUNIT, 3 * FRACUNIT, R_DrawSpanMip);
+  out.lut1w = [src2[63*64+63], src2[63*64+0], src2[0*64+63], src2[0*64+0]]
+    .map(function(i){ return PIX_LUT[cm + (i & 0xff)] >>> 0; });
+  out.v.l2 = drawSpan(10 << 16, 12 << 16, 5 * FRACUNIT, 5 * FRACUNIT, R_DrawSpanMip);
+  var idx16 = [];
+  for (var dy = 0; dy < 4; dy++) for (var dx = 0; dx < 4; dx++) idx16.push(src2[(12+dy)*64 + (10+dx)]);
+  out.lut16 = idx16.map(function(i){ return PIX_LUT[cm + (i & 0xff)] >>> 0; });
+  out.v.deep = drawSpan(10 << 16, 12 << 16, 9 * FRACUNIT, 9 * FRACUNIT, R_DrawSpanMip);
+  out.v.deepVanilla = drawSpan(10 << 16, 12 << 16, 9 * FRACUNIT, 9 * FRACUNIT, R_DrawSpan);
+  setTexScale(0);
+  return JSON.stringify(out);
 })()`));
-ck(RB.rebuilt === true, 'null cache self-heals inside the MIP drawer (drawn, not skipped)');
-ck(RB.healed.every((p, i) => p === RB.vanilla[i]), 'self-healed MIP column === vanilla (no holes)');
-ck(RB.fallback.every((p, i) => p === RB.vanilla[i]), 'dc_texid=-1 falls back to the vanilla column (never skips)');
-ck(RB.initRebuild === true, 'R_InitData rebuilds wall+flat chains synchronously under mode 1 (loadMap transition: zero black frames)');
+ck(SB.v.l1 === rgbAvg(SB.lut1), 'MIP span 2x2 box = hand-computed RGB average of 4 flat taps');
+ck(SB.v.l1w === rgbAvg(SB.lut1w), 'MIP span box wraps at 64 both axes (&63)');
+ck(SB.v.l2 === rgbAvg(SB.lut16), 'MIP span 4x4 box = hand-computed RGB average of 16 flat taps');
+ck(SB.v.deep === SB.v.deepVanilla, 'MIP span step>=8F === vanilla R_DrawSpan (grazing horizon: never solid bands)');
 
-// --- 5c. SPAN drawers (floors/ceilings): flatHalf unit, bilinear hand-check,
-// MIP lod-0 identity vs vanilla R_DrawSpan — all with non-zero cm (table 16).
-const FH = S(`(function(){
-  var p = new Uint8Array(16); for (var i = 0; i < 16; i++) p[i] = i;
-  return Array.from(flatHalf(p, 4, 4)).join(',');
-})()`);
-ck(FH === '2,4,10,12', 'flatHalf 4x4 row-major gradient -> 2x2 box averages (got ' + FH + ')');
+// --- 5c. SPAN SMOOTH drawer: hand-computed bilinear (unchanged semantics),
+// cm = table 16 (NON-ZERO — see section 5 note)
 const SP = JSON.parse(S(`(function(){
-  var f = -1;
-  for (var i = 0; i < numflats; i++) if (flatpix[i] && flatpix[i].length === 4096) { f = i; break; }
-  setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
-  ds_x1 = 10; ds_x2 = 12; ds_y = 20; ds_colormap = 16 << 8;
-  ds_xstep = 0; ds_ystep = 0;                                   // zero steps => lod 0
+  setTexScale(2); R_SetViewSize(11,0); R_ExecuteSetViewSize();
+  ds_x1 = 10; ds_x2 = 11; ds_y = 20; ds_colormap = 16 << 8;
+  ds_xstep = 0; ds_ystep = 0;
   ds_xfrac = (10 << 16) | 0x4000; ds_yfrac = (12 << 16) | 0x8000;
-  function grabRow(){ var a = []; for (var i = 0; i < 2; i++) a.push(viewbuffer[ylookup[20] + columnofs[10+i]] >>> 0); return a; }
-  ds_flatid = f; ds_source = flatpix[f];
-  R_DrawSpan(); var spOrig = grabRow();
-  R_DrawSpanMip(); var spMip = grabRow();
   var src2 = new Uint8Array(4096);
   for (var y = 0; y < 64; y++) for (var x = 0; x < 64; x++) src2[y*64+x] = (x*7 + y*13) & 0xff;
   ds_source = src2;
-  R_DrawSpanSmooth(); var spSmooth = grabRow();
+  R_DrawSpanSmooth();
+  var spSmooth = viewbuffer[ylookup[20] + columnofs[10]] >>> 0;
   var CM = 16 << 8;
-  return JSON.stringify({ f: f, spOrig: spOrig, spMip: spMip, spSmooth: spSmooth,
+  return JSON.stringify({ spSmooth: spSmooth,
     lut: [PIX_LUT[CM + src2[12*64+10]] >>> 0, PIX_LUT[CM + src2[12*64+11]] >>> 0,
-          PIX_LUT[CM + src2[13*64+10]] >>> 0, PIX_LUT[CM + src2[13*64+11]] >>> 0],
-    strides: flatMipStrides[f].join(',') });
+          PIX_LUT[CM + src2[13*64+10]] >>> 0, PIX_LUT[CM + src2[13*64+11]] >>> 0] });
 })()`));
-ck(SP.f >= 0 && SP.spOrig.every((p, i) => p === SP.spMip[i]),
-  'SPAN MIP lod-0 === vanilla R_DrawSpan (non-zero cm, texel-identical)');
-ck(SP.strides === '64,32,16,8,4,2,1', 'flat chain strides 64->1 (got ' + SP.strides + ')');
-ck(SP.spSmooth[0] === blend(blend(SP.lut[0], SP.lut[1], 0x4000), blend(SP.lut[2], SP.lut[3], 0x4000), 0x8000),
+ck(SP.spSmooth === blend(blend(SP.lut[0], SP.lut[1], 0x4000), blend(SP.lut[2], SP.lut[3], 0x4000), 0x8000),
   'SPAN SMOOTH = hand-computed bilinear of the 4 flat taps (fu=1/4, fv=1/2)');
 
 // --- 6. purity: sim/save layers never see the mode (browser-local render state)
