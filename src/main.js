@@ -437,6 +437,12 @@ let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
 // movementY (the handler's freelook branch runs first — freelook overrides).
 let mousey = 0;
 let tradMouseY = false;          // CHEATS mousewalk toggle: off by default (vanilla)
+// DEVIATION (control-to-fire): gates the CTRL half of BT_ATTACK. The gospel
+// attack binding is Ctrl + Space + mouse (buildTiccmd below); this option
+// defaults OFF per user request, so Ctrl alone never fires — Space and mouse
+// firing are unconditional. Off-by-default also guarantees the Ctrl+Alt
+// cursor-release combo can never cost a stray shot.
+let ctrlFireEnabled = false;
 // DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
 // no pitch input at all; while pointer-locked, movementY drives engine
 // viewpitch (logical rows; + = look up) through R_SetViewPitch, which clamps
@@ -543,6 +549,12 @@ let ctrlAltReleaseAt = -1e9;
 window.addEventListener('keydown', e => {
   if (e.ctrlKey && e.altKey && document.pointerLockElement) {
     ctrlAltReleaseAt = performance.now();
+    // drop modifier state so the combo can never leave a held attack/strafe
+    // modifier behind (keyup for Mac-style combos can be swallowed by the
+    // browser while pointer-locked).
+    keys['ControlLeft'] = keys['ControlRight'] = false;
+    keys['AltLeft'] = keys['AltRight'] = false;
+    strafeOn = false;
     document.exitPointerLock();
   }
 });
@@ -716,7 +728,7 @@ function buildTiccmd() {
   cmd.sidemove = Math.max(-MAXPLMOVE, Math.min(MAXPLMOVE, side));
   cmd.angleturn = Math.max(-32768, Math.min(32767, turn | 0));
   let b = 0;
-  if (keys['ControlLeft'] || keys['ControlRight'] || keys['Space'] || keys['__mouse0']) b |= 1;   // BT_ATTACK
+  if ((ctrlFireEnabled && (keys['ControlLeft'] || keys['ControlRight'])) || keys['Space'] || keys['__mouse0']) b |= 1;   // BT_ATTACK — DEVIATION (control-to-fire, default OFF): the gospel Ctrl half is option-gated; Space/mouse stay unconditional
   // BT_USE: vanilla key_use = Enter (g_game.c:329; X11 KEY_ENTER). Shift is
   // NO LONGER use — it is key_speed (run). E/RMB kept as browser conveniences.
   if (keys['KeyE'] || keys['Enter'] || keys['__mouse2']) b |= 2;                                  // BT_USE
@@ -875,6 +887,24 @@ function fallbackCopy(text, done) {
     tradMouseY = tmBox.checked;
     if (!tradMouseY) mousey = 0;
   };
+  // DEVIATION (control-to-fire): CONTROLS-tab checkbox gating the Ctrl half
+  // of BT_ATTACK (default OFF = Ctrl never fires; see flag declaration).
+  const cfBox = $('ch-ctrlfire');
+  cfBox.checked = ctrlFireEnabled;
+  cfBox.onchange = () => { ctrlFireEnabled = cfBox.checked; };
+  window.getCtrlFireEnabled = () => ctrlFireEnabled;   // probe seam (applyTexScale precedent)
+  // PANEL tabs: CHEATS (buttons + tools, default) / CONTROLS (input options).
+  // Chrome state only — nothing in the sim or storage depends on it.
+  const tabC = $('tab-cheats'), tabK = $('tab-controls');
+  const paneC = $('pane-cheats'), paneK = $('pane-controls');
+  const showTab = (controls) => {
+    paneC.style.display = controls ? 'none' : '';
+    paneK.style.display = controls ? '' : 'none';
+    tabC.classList.toggle('active', !controls);
+    tabK.classList.toggle('active', controls);
+  };
+  tabC.onclick = () => showTab(false);
+  tabK.onclick = () => showTab(true);
   // idfa / idkfa (st_stuff.c:563-600): armor 200/2, all weapons+ammo (+keys)
   function arsenal(withKeys) {
     if (!guard()) return;

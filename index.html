@@ -54,6 +54,11 @@
                 padding: 3px 4px; letter-spacing: 2px; text-transform: lowercase; }
   #cheatpanel .seq input::placeholder { color: #633; letter-spacing: 0; }
   #cheatpanel .seq button { flex: 0 0 auto; }
+  /* PANEL tabs (cheats vs controls): reuse the panel button look, add the
+     active-tab highlight. panes are the same .grid, so layout is unchanged. */
+  #cheatpanel .tabs { display: flex; gap: 4px; margin-bottom: 4px; }
+  #cheatpanel .tabbtn { flex: 1 1 0; letter-spacing: 1px; cursor: pointer; }
+  #cheatpanel .tabbtn.active { background: #411; color: #fdd; border-color: #a33; }
   #cheatpanel label.freelook { grid-column: 1 / -1; display: flex; align-items: center;
     gap: 6px; color: #d99; font-size: 11px; letter-spacing: 1px; cursor: pointer;
     padding: 2px 4px; border: 1px solid #611; border-radius: 3px; background: #200; }
@@ -96,17 +101,19 @@
        then and on WADs that somehow lack the lump -->
   <img id="wadlogo" alt="" style="display:none; align-self:center; max-width:96%;
        image-rendering:pixelated; margin:6px 0 8px; border:1px solid #300;">
-  <div class="cap">CHEATS</div>
+  <div class="cap">PANEL</div>
   <div id="cheatpanel">
-    <div class="grid">
+    <div class="tabs">
+      <button class="tabbtn active" id="tab-cheats" title="cheat buttons + panel tools">CHEATS</button>
+      <button class="tabbtn" id="tab-controls" title="input options (browser-local deviations)">CONTROLS</button>
+    </div>
+    <div class="grid" id="pane-cheats">
       <button id="ch-god" title="idqud — Degreelessness Mode">GOD</button>
       <button id="ch-noclip" title="idspispopd — No Clipping">NOCLIP</button>
       <button id="ch-idfa" title="idfa — all guns+ammo, no keys">IDFA</button>
       <button id="ch-kfa" title="kfa — all guns+ammo+keys">KFA</button>
       <button id="ch-choppers" title="iddt-style choppers — chainsaw + invulnerability">CHOPPERS</button>
       <button id="ch-mus" title="play the level's theme">MUSIC</button>
-      <label class="freelook" title="DEVIATION (experimental free-look branch): vertical mouse-look — uncheck to disable and re-center the horizon"><input type="checkbox" id="ch-freelook" checked>FREELOOK</label>
-      <label class="freelook" title="DEVIATION (mousewalk): with FREELOOK off, mouse up/down walks forward/backward (the traditional movement axis); FREELOOK pitch overrides this when enabled"><input type="checkbox" id="ch-tradmousey">MOUSEWALK</label>
       <span class="seq">
         <input id="ch-behold" maxlength="1" placeholder="behold: v s i r a l" spellcheck="false">
         <button id="ch-mypos" title="idmypos — print position in the HUD message">MYPOS</button>
@@ -134,6 +141,11 @@
         </select>
         <button id="ch-warp" title="load the selected map">GO</button>
       </span>
+    </div>
+    <div class="grid" id="pane-controls" style="display:none">
+      <label class="freelook" title="DEVIATION (experimental free-look branch): vertical mouse-look — uncheck to disable and re-center the horizon"><input type="checkbox" id="ch-freelook" checked>FREELOOK</label>
+      <label class="freelook" title="DEVIATION (mousewalk): with FREELOOK off, mouse up/down walks forward/backward (the traditional movement axis); FREELOOK pitch overrides this when enabled"><input type="checkbox" id="ch-tradmousey">MOUSEWALK</label>
+      <label class="freelook" title="DEVIATION (control-to-fire): the Control keys fire the weapon. Gospel attack = Ctrl + Space + mouse; this gates ONLY the Ctrl half — Space and mouse firing are unaffected. OFF by default: Ctrl alone then never fires (so Ctrl+Alt cursor-release can't cost a stray shot)."><input type="checkbox" id="ch-ctrlfire">CONTROL TO FIRE</label>
     </div>
   </div>
   <div class="cap">AUTOMAP <span id="mapname"></span></div>
