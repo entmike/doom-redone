@@ -234,7 +234,8 @@ function R_InitData() {
     var k, d, i;
     texturenames = Object.keys(ASSETS.textures);   // numtextures order
     numtextures = texturenames.length;
-    texMips = null; texMipStrides = null;    // DEVIATION (texture-scaling): LOD cache dies with every (re)load / WAD swap
+    texMips = null; texMipStrides = null;    // DEVIATION (texture-scaling): LOD caches die with every (re)load / WAD swap
+    flatMips = null; flatMipStrides = null;
     for (i = 0; i < texturenames.length; i++) {
         d = ASSETS.textures[texturenames[i]];
         var px = b64decode(d[2]);
@@ -1208,13 +1209,17 @@ function R_ExecuteSetViewSize() {
     // DEVIATION (texture-scaling): the WALL-segment drawer is mode-aware.
     // colfunc/basecolfunc stay the vanilla selector — R_DrawMaskedColumn,
     // sprites and every other consumer must sample UNFILTERED.
-    if (TEX_SCALE_MODE === 1) texBuildMips();   // lazy chain (R_InitData invalidates on WAD swaps)
+    if (TEX_SCALE_MODE === 1) texBuildMips();   // lazy chains: walls + flats (R_InitData invalidates on WAD swaps)
     wallcolfunc = detailshift ? R_DrawColumnLow
         : (TEX_SCALE_MODE === 2 ? R_DrawColumnSmooth
         : (TEX_SCALE_MODE === 1 ? R_DrawColumnMip : R_DrawColumn));
     fuzzcolfunc = R_DrawFuzzColumn;    // 1.10: NO fuzz-low variant
     transcolfunc = R_DrawTranslatedColumn;
-    spanfunc = detailshift ? R_DrawSpanLow : R_DrawSpan;
+    // DEVIATION (texture-scaling): the FLAT drawer (floors/ceilings) is
+    // mode-aware too; R_DrawSpanLow (low-detail double-res) stays vanilla.
+    spanfunc = detailshift ? R_DrawSpanLow
+        : (TEX_SCALE_MODE === 2 ? R_DrawSpanSmooth
+        : (TEX_SCALE_MODE === 1 ? R_DrawSpanMip : R_DrawSpan));
     R_InitBuffer(scaledviewwidth, viewheight);
     R_InitTextureMapping();
     pspritescale = FRACUNIT * viewwidth / SCREENWIDTH | 0;
@@ -1526,8 +1531,10 @@ function R_SetupFrame(player) {
 var dc_x = 0, dc_yl = 0, dc_yh = 0;
 var dc_iscale = 0, dc_texturemid = 0, dc_colormap = 0;
 var dc_source = null, dc_srcoff = 0, dc_translation = null, dc_texid = -1;
+var dc_fu = 0, dc_srcoff2 = 0;    // DEVIATION (texture-scaling): u 16.16 fraction + NEXT texture column (bilinear Smooth)
 var ds_y = 0, ds_x1 = 0, ds_x2 = 0, ds_colormap = 0;
 var ds_xfrac = 0, ds_yfrac = 0, ds_xstep = 0, ds_ystep = 0, ds_source = null;
+var ds_flatid = -1;               // DEVIATION (texture-scaling): flat index for the LOD chain (Mip spans)
 var wallcolfunc = null;    // DEVIATION (texture-scaling): mode-aware WALL drawer
 var colfunc = null, basecolfunc = null, fuzzcolfunc = null,
     transcolfunc = null, spanfunc = null;
@@ -1585,27 +1592,38 @@ function R_DrawColumnLow() {
 // The v+1 neighbor uses the same &127 wrap quirk as the vanilla drawer, so
 // block-boundary behavior matches bug-for-bug. Only solid wall segments
 // route here (wallcolfunc dispatch); sky/sprites/masked walls never do.
+// Bilinear RGB blend of two already-LUT'd colors with a 16.16 weight,
+// rounded to nearest (floor(x*w/65536 + 1/2) — exact for negatives too).
+// Blending happens AFTER PIX_LUT[cm+idx] so colormap/lighting stay exact;
+// w==0 short-circuits to the exact tap (texel-aligned pixels stay vanilla).
+function texLerp(c0, c1, w) {
+    if (w === 0) return c0;
+    // PIX_LUT is 0xFFbbggrr little-endian RGBA (R bits 0-7, B bits 16-23;
+    // engine.js:392-395). Channels blend independently.
+    var b0 = (c0 >> 16) & 0xff, g0 = (c0 >> 8) & 0xff, r0 = c0 & 0xff;
+    var b1 = (c1 >> 16) & 0xff, g1 = (c1 >> 8) & 0xff, r1 = c1 & 0xff;
+    return 0xff000000
+        | (((b0 + (((b1 - b0) * w + 0x8000) >> 16)) & 0xff) << 16)
+        | (((g0 + (((g1 - g0) * w + 0x8000) >> 16)) & 0xff) << 8)
+        |  ((r0 + (((r1 - r0) * w + 0x8000) >> 16)) & 0xff);
+}
 function R_DrawColumnSmooth() {
     var count = dc_yh - dc_yl;
     if (count < 0 || count >= RH) return;  // JS guard vs C UB (clipped by caller)
     var dest = ylookup[dc_yl] + columnofs[dc_x];
     var fracstep = dc_iscale;
     var frac = (dc_texturemid + (dc_yl - centery) * fracstep) | 0;
-    var src = dc_source, off = dc_srcoff, cm = dc_colormap;
+    var src = dc_source, off = dc_srcoff, off2 = dc_srcoff2;
+    var fu = dc_fu, cm = dc_colormap;
     do {
         var v = (frac >> FRACBITS) & 127;
+        var v1 = (v + 1) & 127;            // same &127 wrap quirk as vanilla
         var w = frac & (FRACUNIT - 1);
-        var c0 = PIX_LUT[(cm + src[off + v]) & 0xff];
-        var c1 = PIX_LUT[(cm + src[off + ((v + 1) & 127)]) & 0xff];
-        // PIX_LUT is 0xFFbbggrr little-endian RGBA (R bits 0-7, B bits 16-23;
-        // engine.js:392-395). Channels blend independently — slice order is
-        // cosmetic, but names match the real layout.
-        var b0 = (c0 >> 16) & 0xff, g0 = (c0 >> 8) & 0xff, r0 = c0 & 0xff;
-        var b1 = (c1 >> 16) & 0xff, g1 = (c1 >> 8) & 0xff, r1 = c1 & 0xff;
-        viewbuffer[dest] = 0xff000000
-            | (((b0 + (((b1 - b0) * w + 0x8000) >> 16)) & 0xff) << 16)
-            | (((g0 + (((g1 - g0) * w + 0x8000) >> 16)) & 0xff) << 8)
-            |  ((r0 + (((r1 - r0) * w + 0x8000) >> 16)) & 0xff);
+        var c00 = PIX_LUT[cm + (src[off + v] & 0xff)];
+        var c01 = PIX_LUT[cm + (src[off2 + v] & 0xff)];
+        var c10 = PIX_LUT[cm + (src[off + v1] & 0xff)];
+        var c11 = PIX_LUT[cm + (src[off2 + v1] & 0xff)];
+        viewbuffer[dest] = texLerp(texLerp(c00, c01, fu), texLerp(c10, c11, fu), w);
         dest += RW;
         frac = (frac + fracstep) | 0;
     } while (count--);
@@ -1620,6 +1638,8 @@ function R_DrawColumnSmooth() {
 // lazily — no cost unless mode 1 is actually selected.
 var texMips = null;         // texMips[t] = [L0 blob, L1, ...]
 var texMipStrides = null;   // rows-per-level (= column stride) per texture
+var flatMips = null;        // DEVIATION (texture-scaling): flatMips[f] = [L0 64x64, L1, ...] row-major
+var flatMipStrides = null;  // row WIDTH per flat level
 
 // Pure 2x2 index box-average of one column-major level — extracted so the
 // gate can unit-test it; edge tiles replicate (min clamp).
@@ -1636,9 +1656,24 @@ function mipHalf(p, cols, rows) {
     }
     return out;
 }
+// Pure 2x2 index box-average, ROW-major level (flats are 64x64 row-major) —
+// edge tiles replicate (min clamp).
+function flatHalf(p, w, h) {
+    var ow = (w >> 1) || 1, oh = (h >> 1) || 1;
+    var out = new Uint8Array(ow * oh);
+    for (var y = 0; y < oh; y++) {
+        var y0 = Math.min(2 * y, h - 1), y1 = Math.min(2 * y + 1, h - 1);
+        for (var x = 0; x < ow; x++) {
+            var x0 = Math.min(2 * x, w - 1), x1 = Math.min(2 * x + 1, w - 1);
+            out[y * ow + x] = (p[y0 * w + x0] + p[y0 * w + x1]
+                             + p[y1 * w + x0] + p[y1 * w + x1]) >> 2;
+        }
+    }
+    return out;
+}
 function texBuildMips() {
     if (texMips) return;
-    texMips = []; texMipStrides = [];
+    var T = [], TS = [], F = [], FS = [];   // built atomically: all-or-nothing
     for (var t = 0; t < numtextures; t++) {
         var p = texturepix[t], rows = texturestride[t] | 0;
         var cols = rows > 0 ? (p.length / rows) | 0 : 1;
@@ -1649,8 +1684,22 @@ function texBuildMips() {
             chain.push(nx); strides.push(nr);
             p = nx; rows = nr; cols = nc; depth++;
         }
-        texMips[t] = chain; texMipStrides[t] = strides;
+        T[t] = chain; TS[t] = strides;
     }
+    for (var f = 0; f < numflats; f++) {
+        var q = flatpix[f], w = 64, h = 64;
+        var fc = [q], fs = [64], fd = 1;
+        if (q && q.length === 4096) {    // DOOM flats are 64x64; odd blobs skip halving
+            while (w > 1 && h > 1 && fd < 8) {
+                var nx2 = flatHalf(q, w, h);
+                var nw = (w >> 1) || 1, nh = (h >> 1) || 1;
+                fc.push(nx2); fs.push(nw);
+                q = nx2; w = nw; h = nh; fd++;
+            }
+        }
+        F[f] = fc; FS[f] = fs;
+    }
+    texMips = T; texMipStrides = TS; flatMips = F; flatMipStrides = FS;
 }
 // DEVIATION (texture-scaling): MIPMAP wall-column drawer. LOD per column
 // from |dc_iscale| (texture rows per screen pixel, 16.16): lod = max L with
@@ -1678,7 +1727,7 @@ function R_DrawColumnMip() {
     do {
         var v = (frac >> vshift) % rowsL;
         if (v < 0) v += rowsL;
-        viewbuffer[dest] = PIX_LUT[(cm + lev[offL + v]) & 0xff];
+        viewbuffer[dest] = PIX_LUT[cm + (lev[offL + v] & 0xff)];
         dest += RW;
         frac = (frac + dc_iscale) | 0;
     } while (count--);
@@ -1835,6 +1884,56 @@ function R_DrawSpanLow() {
         var spot = ((((yfrac >> (16 - 6)) & (63 * 64)) + ((xfrac >> 16) & 63)) | 0);
         var px = PIX_LUT[cm + (src[spot] & 0xff)];
         viewbuffer[dest++] = px; viewbuffer[dest++] = px;
+        xfrac = (xfrac + ds_xstep) | 0;
+        yfrac = (yfrac + ds_ystep) | 0;
+    } while (count--);
+}
+// DEVIATION (texture-scaling): mode-aware FLAT drawers (floors/ceilings).
+// Vanilla R_DrawSpan: 64x64 row-major flat, spot = ((yfrac>>10)&(63*64)) +
+// ((xfrac>>16)&63) — equivalent to ytexel*64 + xtexel. Smooth = bilinear
+// 4-tap with per-pixel (fu, fv), RGB blended AFTER the colormap LUT
+// (lighting stays exact); Mip = per-span LOD chain (flatHalf, 64..1) with
+// lod from the MAX axis step (anisotropic compromise: floors stretch via
+// xstep, ceilings via ystep; one level per span, documented). Both keep
+// the vanilla PIX_LUT[cm + idx] pixel form EXACTLY — no LUT-index drift.
+function R_DrawSpanSmooth() {
+    var xfrac = ds_xfrac, yfrac = ds_yfrac;
+    var dest = ylookup[ds_y] + columnofs[ds_x1];
+    var count = ds_x2 - ds_x1;
+    if (count < 0 || count >= 2 * RW) return;  // JS guard vs C UB
+    var cm = ds_colormap, src = ds_source;
+    var xstep = ds_xstep, ystep = ds_ystep;
+    do {
+        var x0 = (xfrac >> FRACBITS) & 63, y0 = (yfrac >> FRACBITS) & 63;
+        var x1 = (x0 + 1) & 63, y1 = (y0 + 1) & 63;
+        var fu = xfrac & (FRACUNIT - 1), fv = yfrac & (FRACUNIT - 1);
+        var c00 = PIX_LUT[cm + (src[y0 * 64 + x0] & 0xff)];
+        var c01 = PIX_LUT[cm + (src[y0 * 64 + x1] & 0xff)];
+        var c10 = PIX_LUT[cm + (src[y1 * 64 + x0] & 0xff)];
+        var c11 = PIX_LUT[cm + (src[y1 * 64 + x1] & 0xff)];
+        viewbuffer[dest++] = texLerp(texLerp(c00, c01, fu), texLerp(c10, c11, fu), fv);
+        xfrac = (xfrac + xstep) | 0;
+        yfrac = (yfrac + ystep) | 0;
+    } while (count--);
+}
+function R_DrawSpanMip() {
+    var xfrac = ds_xfrac, yfrac = ds_yfrac;
+    var dest = ylookup[ds_y] + columnofs[ds_x1];
+    var count = ds_x2 - ds_x1;
+    if (count < 0 || count >= 2 * RW) return;  // JS guard vs C UB
+    var cm = ds_colormap;
+    var levels = (ds_flatid >= 0 && flatMips) ? flatMips[ds_flatid] : null;
+    if (!levels) { R_DrawSpan(); return; }      // defensive: unknown flat -> vanilla
+    var stx = ds_xstep < 0 ? -ds_xstep : ds_xstep;
+    var sty = ds_ystep < 0 ? -ds_ystep : ds_ystep;
+    var step = stx > sty ? stx : sty;           // anisotropic: max axis, single LOD
+    var lod = 0;
+    while (lod + 1 < levels.length && step >= (FRACUNIT << (lod + 1))) lod++;
+    var lev = levels[lod], strideL = flatMipStrides[ds_flatid][lod], maskL = strideL - 1;
+    var sh = FRACBITS + lod;
+    do {
+        var spot = ((((yfrac >> sh) & maskL) * strideL + ((xfrac >> sh) & maskL)) | 0);
+        viewbuffer[dest++] = PIX_LUT[cm + (lev[spot] & 0xff)];
         xfrac = (xfrac + ds_xstep) | 0;
         yfrac = (yfrac + ds_ystep) | 0;
     } while (count--);
@@ -2022,6 +2121,7 @@ function R_DrawPlanes() {
             continue;
         }
         ds_source = flatpix[flattranslation[pl.picnum]];   // r_plane.c:424
+        ds_flatid = flattranslation[pl.picnum];            // DEVIATION (texture-scaling): flat LOD-chain key
         planeheight = Math.abs(pl.height - viewz) | 0;
         light = (pl.lightlevel >> LIGHTSEGSHIFT) + extralight;
         if (light >= LIGHTLEVELS) light = LIGHTLEVELS - 1;
@@ -2318,6 +2418,7 @@ function R_RenderSegLoop() {
         if (segtextured) {
             angle = ((rw_centerangle + xtoviewangle[rw_x]) >>> 0) >>> ANGLETOFINESHIFT;
             texturecolumn = (rw_offset - FixedMul(finetangent[angle], rw_distance)) | 0;
+            dc_fu = texturecolumn & (FRACUNIT - 1);   // DEVIATION (texture-scaling): keep the u fraction for bilinear walls
             texturecolumn >>= FRACBITS;
             index = rw_scale >> LIGHTSCALESHIFT;
             if (index >= MAXLIGHTSCALE) index = MAXLIGHTSCALE - 1;
@@ -2330,6 +2431,7 @@ function R_RenderSegLoop() {
             dc_texturemid = rw_midtexturemid;
             var c = R_GetColumn(midtexture, texturecolumn);
             dc_source = c[0]; dc_srcoff = c[1]; dc_texid = midtexture;
+            dc_srcoff2 = R_GetColumn(midtexture, texturecolumn + 1)[1];
             wallcolfunc();
             ceilingclip[rw_x] = viewheight;
             floorclip[rw_x] = -1;
@@ -2343,6 +2445,7 @@ function R_RenderSegLoop() {
                     dc_texturemid = rw_toptexturemid;
                     var c2 = R_GetColumn(toptexture, texturecolumn);
                     dc_source = c2[0]; dc_srcoff = c2[1]; dc_texid = toptexture;
+                    dc_srcoff2 = R_GetColumn(toptexture, texturecolumn + 1)[1];
                     wallcolfunc();
                     ceilingclip[rw_x] = mid;
                 } else ceilingclip[rw_x] = yl - 1;
@@ -2357,6 +2460,7 @@ function R_RenderSegLoop() {
                     dc_texturemid = rw_bottomtexturemid;
                     var c3 = R_GetColumn(bottomtexture, texturecolumn);
                     dc_source = c3[0]; dc_srcoff = c3[1]; dc_texid = bottomtexture;
+                    dc_srcoff2 = R_GetColumn(bottomtexture, texturecolumn + 1)[1];
                     wallcolfunc();
                     floorclip[rw_x] = mid;
                 } else floorclip[rw_x] = yh + 1;
