@@ -119,7 +119,7 @@
           <option value="3">960x600 (3x)</option>
           <option value="4">1280x800 (4x)</option>
         </select>
-        <select id="ch-texscale" title="DEVIATION (texture-scaling experiment): wall-texture filtering — Original = vanilla nearest-texel (default, byte-identical); Mipmap = per-column LOD chain (kills distant-wall shimmer; lighting stays exact); Smooth = v-axis linear magnification filter (softens texel blocks at high res). Masked textures, sprites, sky and flats stay Original in v1.">
+        <select id="ch-texscale" title="DEVIATION (texture-scaling experiment): wall-texture filtering — Original = vanilla nearest-texel (default, byte-identical); Mipmap = on-demand RGB area averaging (kills distant shimmer; lighting stays exact); Smooth = bilinear magnification filter (softens texel blocks at high res). Masked textures, sprites, sky and flats stay Original in v1.">
           <option value="0">tex: original</option>
           <option value="1">tex: mipmap</option>
           <option value="2">tex: smooth</option>
