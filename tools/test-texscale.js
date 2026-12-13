@@ -23,8 +23,8 @@ S(`R_InitData(); R_InitColormaps(); setRenderScale(1); R_SetViewSize(11, 0); R_E
 // --- 1. UI ships the dropdown (original default + smooth; no dead mipmap yet)
 const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 ck(/id="ch-texscale"/.test(htmlSrc), 'index.html ships ch-texscale select');
-ck(/>tex: original</.test(htmlSrc) && />tex: smooth</.test(htmlSrc), 'options: original + smooth');
-ck(!/tex: mipmap/.test(htmlSrc), 'no dead mipmap offer until implemented');
+ck(/>tex: original</.test(htmlSrc) && />tex: mipmap</.test(htmlSrc) && />tex: smooth</.test(htmlSrc),
+  'options: original + mipmap + smooth');
 
 // --- 2. main.js wiring
 const mainSrc = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
@@ -38,15 +38,24 @@ ck(/id="ch-texscale"[\s\S]{0,400}applyTexScale\(\+chTex\.value\)/.test(mainSrc) 
   /applyTexScale\(\+chTex\.value\)/.test(mainSrc), 'dropdown listener wired');
 
 // --- 3. engine mode semantics
-ck(S(`setTexScale(1) === false && TEX_SCALE_MODE === 0`), 'mode 1 rejected (reserved for mipmap)');
-ck(S(`setTexScale(7) === false && TEX_SCALE_MODE === 0`), 'out-of-range rejected');
-ck(S(`setTexScale(2) === true && TEX_SCALE_MODE === 2`), 'setTexScale(2) accepted');
-ck(S(`setTexScale(2) === false`), 'no-change returns false');
+ck(S(`setTexScale(1) === true && TEX_SCALE_MODE === 1 && setTexScale(1) === false`),
+  'mode 1 (mipmap) accepted + no-change false');
+ck(S(`setTexScale(7) === false && setTexScale(-2) === false && TEX_SCALE_MODE === 1`),
+  'out-of-range / negative rejected');
+ck(S(`setTexScale(2) === true && setTexScale(0) === true && TEX_SCALE_MODE === 0 && setTexScale(0) === false`),
+  'modes 2/0 cycle cleanly');
 
 // --- 4. dispatch: wall mode-aware; colfunc/basecolfunc (masked+sprite path) pristine
-ck(S(`R_SetViewSize(11,0); R_ExecuteSetViewSize();
+ck(S(`setTexScale(2); R_SetViewSize(11,0); R_ExecuteSetViewSize();
       wallcolfunc === R_DrawColumnSmooth && colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
   'mode 2: wallcolfunc===Smooth; colfunc/basecolfunc untouched (masked/sprite stay unfiltered)');
+ck(S(`setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
+      wallcolfunc === R_DrawColumnMip && colfunc === R_DrawColumn && basecolfunc === R_DrawColumn`),
+  'mode 1: wallcolfunc===Mip; colfunc/basecolfunc untouched');
+ck(S(`texMips && texMipStrides && texMips.length === numtextures &&
+      texMips.every(function(ch, i){ return ch[0] === texturepix[i]; }) &&
+      texMipStrides.every(function(st){ for (var k = 1; k < st.length; k++) if (st[k] !== ((st[k-1] >> 1) || 1)) return false; return true; })`),
+  'chain per texture: L0 === texturepix (no copy), strides halve with ||1 floor');
 ck(S(`setTexScale(0); R_SetViewSize(11,0); R_ExecuteSetViewSize();
       wallcolfunc === R_DrawColumn && colfunc === R_DrawColumn`),
   'mode 0: wallcolfunc===R_DrawColumn (byte-identical default path)');
@@ -86,10 +95,34 @@ ck(U.smoothMid.every(p => p === blend(U.c0, U.c1, 0x8000)),
 ck(U.smoothF.every(p => [0, 8, 16].every(k => Math.abs(((p >> k) & 0xff) - ((U.c1 >> k) & 0xff)) <= 1)),
   'w=0xffff: within 1/255 per channel of c1 (rounding)');
 
+// --- 5b. MIPMAP: pure box-average + lod-0 column identity vs the vanilla drawer
+const HP = S(`(function(){
+  var p = new Uint8Array(16); for (var i = 0; i < 16; i++) p[i] = i;
+  return Array.from(mipHalf(p, 4, 4)).join(',');
+})()`);
+ck(HP === '2,4,10,12', 'mipHalf 4x4 gradient -> 2x2 box averages (got ' + HP + ')');
+const M = JSON.parse(S(`(function(){
+  var tid = -1;
+  for (var t = 0; t < numtextures; t++) if (texturestride[t] >= 16) { tid = t; break; }
+  setTexScale(1); R_SetViewSize(11,0); R_ExecuteSetViewSize();
+  dc_x = 5; dc_yl = 10; dc_yh = 13; dc_iscale = FRACUNIT >> 2;   // < FRACUNIT => lod 0
+  dc_texid = tid; dc_source = texturepix[tid]; dc_srcoff = 4 * texturestride[tid];
+  dc_colormap = 0; dc_translation = null;
+  dc_texturemid = ((8 << 16) + ((centery - 10) * (FRACUNIT >> 2))) | 0;  // v lands on 8
+  var a = [], b = [];
+  for (var i = 0; i < 4; i++) { R_DrawColumn(); a.push(viewbuffer[ylookup[10+i] + columnofs[5]] >>> 0); }
+  for (var j = 0; j < 4; j++) { R_DrawColumnMip(); b.push(viewbuffer[ylookup[10+j] + columnofs[5]] >>> 0); }
+  setTexScale(0);
+  return JSON.stringify({ tid: tid, a: a, b: b, lv: (texMips && texMips[tid]) ? texMips[tid].length : 0 });
+})()`));
+ck(M.tid >= 0 && M.a.every(function(p, i) { return p === M.b[i]; }),
+  'MIP drawer at lod 0 === vanilla drawer (column identity, tex ' + M.tid + ')');
+ck(M.lv >= 1, 'chain has levels for the tested texture (' + M.lv + ')');
+
 // --- 6. purity: sim/save layers never see the mode (browser-local render state)
 for (const f of ['src/game.js', 'src/p_saveg.js']) {
   const src = fs.readFileSync(path.join(root, f), 'utf8');
-  ck(!/TEX_SCALE_MODE|wallcolfunc|R_DrawColumnSmooth|setTexScale/.test(src),
+  ck(!/TEX_SCALE_MODE|wallcolfunc|R_DrawColumn|setTexScale|texMips|texBuildMips/.test(src),
     f + ' purity (no texture-mode references)');
 }
 

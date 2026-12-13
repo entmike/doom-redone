@@ -93,7 +93,9 @@ function ok(name, cond, extra) {
     return d;
   })()`);
   ok(`scene frozen for the diff: dual-capture delta = 0 (${staticOK} px)`, staticOK === 0);
-  await shot('original');
+  // Screenshots run AFTER each diff — Page.captureScreenshot with
+  // captureBeyondViewport between captures was observed to disturb the page
+  // surface (baseline contamination => bogus sky-band diffs in earlier runs).
 
   // switch to SMOOTH live
   await ev(`applyTexScale(2); TEX_SCALE_MODE`); await sleep(400);
@@ -117,6 +119,40 @@ function ok(name, cond, extra) {
   ok(`wall band filtered (${diff.wall} px changed)`, diff.wall > 1000, diff);
   ok(`sky band UNTOUCHED (${diff.sky} px changed = 0)`, diff.sky === 0, diff);
   await shot('smooth');
+
+  // MIPMAP leg: wall band must ALSO move (different texel selection), sky identical
+  await ev(`applyTexScale(1); TEX_SCALE_MODE`); await sleep(400);
+  const st1 = JSON.parse(await ev(`JSON.stringify({m: TEX_SCALE_MODE,
+    mip: wallcolfunc === R_DrawColumnMip, pure: colfunc === R_DrawColumn,
+    sel: (document.getElementById('ch-texscale')||{}).value})`));
+  ok('mode 1 live: wallcolfunc===Mip, colfunc pristine, dropdown synced',
+    st1.m === 1 && st1.mip === true && st1.pure === true && String(st1.sel) === '1', st1);
+  const diff1 = JSON.parse(await ev(`(function(){
+    var A = window.__texA, B = viewbuffer, n = Math.min(A.length, B.length);
+    var sky = 0, wall = 0;
+    var skyEnd = (RH * 0.25 | 0) * RW, wallA = (RH * 0.35 | 0) * RW, wallB = (RH * 0.8 | 0) * RW;
+    for (var i = 0; i < n; i++) {
+      if (A[i] !== B[i]) { if (i < skyEnd) sky++; else if (i >= wallA && i < wallB) wall++; }
+    }
+    return JSON.stringify({ sky: sky, wall: wall });
+  })()`));
+  ok(`mipmap wall band filtered (${diff1.wall} px changed)`, diff1.wall > 500, diff1);
+  ok(`mipmap sky band UNTOUCHED (${diff1.sky} px changed = 0)`, diff1.sky === 0, diff1);
+  await shot('mipmap');
+
+  // ROUND-TRIP IDENTITY: mode 0 after 1+2 must restore the baseline frame
+  // BYTE-IDENTICALLY — filtering is a pure function of mode; no state leaks.
+  await ev(`applyTexScale(0); TEX_SCALE_MODE`); await sleep(400);
+  const rt = await ev(`(function(){
+    var A = window.__texA, B = viewbuffer, n = Math.min(A.length, B.length), d = 0;
+    for (var i = 0; i < n; i++) if (A[i] !== B[i]) d++;
+    return d;
+  })()`);
+  ok(`round-trip: mode 0 after 1+2 === baseline byte-identically (${rt} px differ = 0)`, rt === 0);
+  await shot('original');
+
+  // leave mode 2 stored for the persistence leg below
+  await ev(`applyTexScale(2); 'restore smooth for the persistence leg'`); await sleep(200);
 
   // persistence: reload WITHOUT ?tex= — stored mode must survive
   await call('Page.navigate', { url: 'http://127.0.0.1:8791/index.html?wad=wads/doom1.wad&map=E1M1&res=2&t=' + Date.now() });
