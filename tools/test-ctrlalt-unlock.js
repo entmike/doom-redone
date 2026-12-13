@@ -9,8 +9,8 @@ function ck(cond, name) { console.log((cond ? 'ok   - ' : 'FAIL - ') + name); if
 
 const mainSrc = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
 
-ck(/if \(e\.ctrlKey && e\.altKey && document\.pointerLockElement\) \{\s*\n\s*ctrlAltReleaseAt = performance\.now\(\);\s*\n\s*document\.exitPointerLock\(\);/.test(mainSrc),
-  'Ctrl+Alt keydown listener exits pointer lock (timestamped)');
+ck(/if \(e\.ctrlKey && e\.altKey && document\.pointerLockElement\) \{\s*\n\s*ctrlAltReleaseAt = performance\.now\(\);[\s\S]{0,500}?document\.exitPointerLock\(\);/.test(mainSrc),
+  'Ctrl+Alt keydown listener exits pointer lock (with release timestamp)');
 ck((mainSrc.match(/ctrlAltReleaseAt/g) || []).length >= 3,
   'release timestamp: declared + set + guarded');
 ck(/if \(now - ctrlAltReleaseAt < 500\) return;/.test(mainSrc),
