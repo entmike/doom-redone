@@ -1424,6 +1424,7 @@ async function boot() {
   MEN.Init(menuHooks());         // Esc / F1-F10 open the menu even here
   applySavedSettings();          // M_LoadDefaults (localStorage)
   initResolution();              // HIGH-RES: ?res= / saved render scale
+  initTexScale();                // DEVIATION (texture-scaling): ?tex= / saved mode
   G.G_InitNew(2, mapEp, mapNum); // sk_medium
   usergame = true;               // G_InitNew: usergame = true
   HUD.ST_init(player);           // st_stuff.c ST_start: fresh face/key/arms widgets

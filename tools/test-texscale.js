@@ -31,8 +31,9 @@ const mainSrc = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
 ck(/function applyTexScale\(m\)/.test(mainSrc) && /window\.applyTexScale/.test(mainSrc),
   'applyTexScale defined + exported');
 ck(/doom-redone:texScale/.test(mainSrc), 'persistence key doom-redone:texScale');
-ck(/function initTexScale\(\)/.test(mainSrc) && /initTexScale\(\);/.test(mainSrc),
-  'initTexScale defined AND called at boot');
+const texCalls = (mainSrc.match(/initTexScale\(\);/g) || []).length;
+ck(/function initTexScale\(\)/.test(mainSrc) && texCalls >= 2,
+  'initTexScale defined AND called on BOTH boot paths (bootTitle + direct ?map=) — got ' + texCalls);
 ck(/id="ch-texscale"[\s\S]{0,400}applyTexScale\(\+chTex\.value\)/.test(mainSrc) ||
   /applyTexScale\(\+chTex\.value\)/.test(mainSrc), 'dropdown listener wired');
 
