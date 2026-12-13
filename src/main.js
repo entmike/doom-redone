@@ -407,13 +407,20 @@ let tradMouseY = false;          // CHEATS mousewalk toggle: off by default (van
 // DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
 // no pitch input at all; while pointer-locked, movementY drives engine
 // viewpitch (logical rows; + = look up) through R_SetViewPitch, which clamps
-// to the live horizon limit. Gain: the full pitch traverse (-lim..+lim) is
-// FREELOOK_PITCH_SWEEP_FRAC of a canvas-height mouse sweep, scaled by the
-// same mouseSensitivity factor the X axis uses (default sens 5 => 1.0).
+// to the live horizon limit. Gain (tuned 2026-12-13): a CANVAS-INDEPENDENT
+// constant rows-per-px — the same property the X axis has after the
+// accumulation-model revert — scaled by the mouseSensitivity factor (default
+// sens 5 => x1.0). At 0.55 rows/px a one-sided reach (0..+lim = 100 logical
+// rows, horizon walking a full screen) takes ~182px of mouse; the full
+// ±lim traverse ~364px — a comparable wrist distance to a 90-degree
+// horizontal flick (~512px at default sens) while covering two screen
+// heights of look. The old 0.5*clientHeight sweep model made the same
+// traverse take ~400px at an 800px canvas and ~600px+ at 1200px+: flicking
+// up/down degraded on tall canvases.
 // The CHEATS-panel checkbox toggles it; off => movementY ignored and the
 // horizon re-centers (flag is browser-local, like viewpitch itself).
 let freelookEnabled = true;
-const FREELOOK_PITCH_SWEEP_FRAC = 0.5;
+const FREELOOK_PITCH_ROWS_PER_PX = 0.55;  // tuning knob: logical rows per mouse px at default sens
 // DEVIATION free-look: KEYBOARD pitch — PageUp/PageDown as held impulses
 // (free-look without a mouse). Rate is wall-clock (logical rows/second x
 // frame dt), so the feel is identical at any fps; the same R_SetViewPitch
@@ -425,9 +432,7 @@ window.addEventListener('mousemove', e => {
   if (document.pointerLockElement !== canvas) return;
   mousex += e.movementX;
   if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
-    const gain = (viewheight / RENDER_SCALE)
-      / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
-      * (mouseSensitivity + 5) / 10;
+    const gain = FREELOOK_PITCH_ROWS_PER_PX * (mouseSensitivity + 5) / 10;
     R_SetViewPitch(viewpitch - e.movementY * gain);
   } else if (tradMouseY) {
     // DEVIATION (mousewalk): freelook OFF + toggle ON => movementY walks.

@@ -89,8 +89,10 @@ function ok(name, cond, extra) {
   ok('baseline: viewpitch 0, centery == base', st.vp === 0 && st.dy === 0, st);
   await shot('level');
 
-  // documented gain: full traverse = canvas.clientHeight * SWEEP_FRAC (0.5) px
-  const gain = (st.vh / st.rs) / (st.ch * 0.5) * ((st.sens + 5) / 10);
+  // tuned gain: canvas-independent rows/px constant x sensitivity
+  // (read live from main.js — no mirrored-drift)
+  const rpp = await ev(`(typeof FREELOOK_PITCH_ROWS_PER_PX !== 'undefined') ? FREELOOK_PITCH_ROWS_PER_PX : NaN`);
+  const gain = rpp * ((st.sens + 5) / 10);
   const lim = Math.floor(st.vh / st.rs / 2);
   const limPhys = lim * st.rs;   // sway compares PHYSICAL rows: lim*RENDER_SCALE
   // mouse UP 60px -> look up -> pitch +60*gain
