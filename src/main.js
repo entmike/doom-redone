@@ -389,28 +389,19 @@ const keyQueue = [];
   });
 })();
 
-// ---- mouse: gospel linuxdoom pipeline, EVENT-TIME scaling (fixes the
-// per-tic accumulate divergence — audit item 1). X11 driver scales every
-// motion event (i_video.c:250-251: data2 = dx<<2 right-positive, data3 =
-// (lastmousey-y)<<2 Y-INVERTED so up = positive) and posts ONLY nonzero-
-// motion events (:254 `if (event.data2 || event.data3)`). G_Responder
-// (g_game.c:579-580) then ASSIGNS per event — last-event-wins, never +=:
-//   mousex = ev->data2*(mouseSensitivity+5)/10;
-//   mousey = ev->data3*(mouseSensitivity+5)/10;
-// G_BuildTiccmd consumes the STORED scaled values directly (:405-411:
-// forward += mousey; strafe ? side += mousex*2 : angleturn -= mousex*0x8)
-// and zeroes both. Browser adaptation: pointer-lock movementX/Y replaces
-// the X11 motion deltas; the zero-event filter and per-event trunc are
-// replicated 1:1, including C's quirk that a one-axis event assigns BOTH
-// balances (a pure-vertical move zeroes pending mousex).
-let mousex = 0;                 // event-scaled turn balance (last event wins)
+// ---- mouse: d_input.c style. DOOM mouselook doesn't exist in 1.10; mouse x
+// accumulates into a turning balance consumed by G_BuildTiccmd:
+//   angleturn += (mousex << 2) * (mouseSensitivity+5) / 10, then *8 (defaults.h
+//   mouseSensitivity=5 -> <<2*(5+5)/10 = <<2, then m_forward/m_side scaled by
+//   0x8<<mouse_acceleration... for sensitivity only: angleturn += mousex<<2
+//   *sens*... we use the canonical I_/G_ combination:
+//   angleturn = (mousex << 2) * (mouseSensitivity + 5) / 10; angleturn *= 0x8;
+let mousex = 0;
 let mouseSensitivity = 5;        // defaults.h default
 let mouselookEnabled = false;    // deviation: pointer-lock gives analog turning
-// DEVIATION (mousewalk): mouse-y walk balance — same event-time scaled
-// pipeline as mousex (i_video.c:251 Y-invert <<2, g_game.c:580 assign,
-// :405 forward += mousey at consume), BUT gated: assigned only when
-// tradMouseY is on and freelook pitch is not consuming movementY (the
-// handler's freelook branch runs first — freelook overrides).
+// DEVIATION (mousewalk): mouse-y movement balance, consumed per tic exactly
+// like mousex. Accumulated ONLY when freelook pitch is not consuming
+// movementY (the handler's freelook branch runs first — freelook overrides).
 let mousey = 0;
 let tradMouseY = false;          // CHEATS mousewalk toggle: off by default (vanilla)
 // DEVIATION (free-look, experimental): vertical mouse-look. Vanilla 1.10 has
@@ -432,25 +423,16 @@ const FREELOOK_KEY_PITCH_RATE = 160;   // logical rows per second held
 let keyPitchAt = 0;                    // timestamp of the last applied frame
 window.addEventListener('mousemove', e => {
   if (document.pointerLockElement !== canvas) return;
-  // Gospel zero-motion filter: i_video.c:254 posts only nonzero events, so a
-  // 0,0 event can never wipe a pending impulse. A nonzero event on ONE axis
-  // still assigns BOTH (g_game.c:579-580 assigns mousex unconditionally —
-  // the last-event-wins quirk is replicated verbatim).
-  if (e.movementX || e.movementY) {
-    // g_game.c:579 — per-event scale, ASSIGN (overwrite; never accumulate)
-    mousex = Math.trunc((e.movementX << 2) * (mouseSensitivity + 5) / 10);
-    if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
-      const gain = (viewheight / RENDER_SCALE)
-        / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
-        * (mouseSensitivity + 5) / 10;
-      R_SetViewPitch(viewpitch - e.movementY * gain);
-    } else if (tradMouseY) {
-      // DEVIATION (mousewalk) gate + gospel Y pipeline: i_video.c:251
-      // data3 = (lasty - y)<<2 (up = positive), g_game.c:580 scale+assign,
-      // :405 forward += mousey at consume. Never assigned while freelook
-      // is on — that is the override; consume always zeroes (C:411).
-      mousey = Math.trunc(((-e.movementY) << 2) * (mouseSensitivity + 5) / 10);
-    }
+  mousex += e.movementX;
+  if (freelookEnabled && typeof viewpitch !== 'undefined' && canvas.clientHeight > 0) {
+    const gain = (viewheight / RENDER_SCALE)
+      / (canvas.clientHeight * FREELOOK_PITCH_SWEEP_FRAC)
+      * (mouseSensitivity + 5) / 10;
+    R_SetViewPitch(viewpitch - e.movementY * gain);
+  } else if (tradMouseY) {
+    // DEVIATION (mousewalk): freelook OFF + toggle ON => movementY walks.
+    // Never accumulated while freelook is on — that is the override.
+    mousey += e.movementY;
   }
 });
 canvas.addEventListener('click', () => {
@@ -639,30 +621,34 @@ function buildTiccmd() {
   if (keys['KeyS']) fwd -= FORWARDMOVE[speed];
   if (keys['KeyD']) side += SIDEMOVE[speed];   // strafe right
   if (keys['KeyA']) side -= SIDEMOVE[speed];
-  // Mouse consumption — balances are STORED EVENT-SCALED (the handler
-  // replicates i_video.c:250-251 <<2 + Y-invert and g_game.c:579-580
-  // *(sens+5)/10 per event, last-event-wins). BuildTiccmd consumes the
-  // stored values directly in gospel order: side += mousex*2 (:407) /
-  // angleturn -= mousex*0x8 (:409) / forward += mousey (:405), then zeroes
-  // both (:411). No rescaling happens here — the C intermediate truncs all
-  // live in G_Responder.
+  // mouse turn (g_game.c G_BuildTiccmd): balance->angleturn, scaled by
+  // sensitivity then *8; strafe key routes x to sidemove (x<<3, no sens)
   if (mousex) {
+    // Gospel order: I_ layer scales raw dx by <<2 (i_video.c:250), G_Responder
+    // then truncs mousex = d*(sens+5)/10 (g_game.c:579) BEFORE G_BuildTiccmd
+    // consumes it (side += mousex*2 :407 / angleturn -= mousex*8 :409). The
+    // C intermediate trunc matters at non-default sensitivity.
+    const mx = Math.trunc((mousex << 2) * (mouseSensitivity + 5) / 10);
     if (strafeOn) {
-      side += (mousex * 2);                  // C: side += mousex*2 (g_game.c:407)
+      side += (mx * 2);                  // C: side += mousex*2 (g_game.c:407)
     } else {
       // C: cmd->angleturn -= mousex*0x8 — positive angleturn turns LEFT
       // (p_user.c angle += angleturn<<16, CCW), so mouse-right must NEGATE.
-      turn -= mousex * 8;
+      turn -= mx * 8;
     }
     mousex = 0;
   }
-  // DEVIATION (mousewalk): same stored-value consumption as C (:405
-  // forward += mousey; mousey already carries the i_video Y inversion, so
-  // up = positive = forward). Port gate: applied only when tradMouseY &&
-  // !freelookEnabled; always zeroed (:411 semantics) so a mid-flick flag
-  // flip can't stale-jump.
+  // DEVIATION (mousewalk): mouse y -> forward/backward impulse on the
+  // traditional movement axis. Gospel sensitivity pipeline as mousex
+  // (I_ <<2-style scale, g_game.c:579 trunc) with a gentler <<1 tap so small
+  // nudges crawl instead of saturating the ±MAXPLMOVE clamp, then x2 like
+  // the strafe axis. Mouse UP (movementY<0) = FORWARD. Double-gated
+  // (tradMouseY && !freelookEnabled) — the handler already refuses to
+  // accumulate under freelook; the balance is dropped either way so a flag
+  // flip mid-flick can't stale-jump.
   if (mousey) {
-    if (tradMouseY && !freelookEnabled) fwd += mousey;
+    const my = Math.trunc((mousey << 1) * (mouseSensitivity + 5) / 10);
+    if (tradMouseY && !freelookEnabled) fwd -= my * 2;
     mousey = 0;
   }
   // vanilla clamps BOTH axes to ±MAXPLMOVE before storing (g_game.c:416-421)
@@ -821,7 +807,7 @@ function fallbackCopy(text, done) {
   };
   // DEVIATION (mousewalk): second toggle — with FREELOOK off, mouse up/down
   // performs the traditional forward/backward movement. FREELOOK pitch
-  // OVERRIDES this when enabled (handler never assigns mousey then).
+  // OVERRIDES this when enabled (handler never accumulates mousey then).
   // Disabling drops any pending balance (no stale jump on re-enable).
   const tmBox = $('ch-tradmousey');
   tmBox.checked = tradMouseY;
