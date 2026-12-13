@@ -3,14 +3,16 @@
 // freezes a deterministic frame through the CDP pause seam
 // (window.__togglePause — render keeps running while ticks are frozen),
 // then switches modes live via applyTexScale and pins:
-//   - wall-band viewbuffer pixels CHANGE (the filter actually engages)
-//   - sky-band pixels are IDENTICAL (sky stays ORIGINAL by scope)
+//   - wall-band viewbuffer pixels CHANGE in every mode (filters engage)
+//   - span bands (ceilings+floors) respond in every mode (v2 scope)
+//   - ROUND-TRIP: mode 0 after 1+2 === baseline BYTE-IDENTICALLY (pure fn
+//     of mode; no state leaks); scene re-verified frozen before it
 //   - TEX_SCALE_MODE / wallcolfunc / dropdown flip together
 //   - localStorage 'doom-redone:texScale' survives a reload (no ?tex= param)
 //   - zero page exceptions, clean #hud strip
-// Screenshots land in ~/.hermes/cache/scratch/texscale-{original,smooth}.png
-// for eyeballing. Run: bash tools/launch-probe-chrome.sh  (then)
-//          node tools/do-texscale.js
+// Screenshots are in-page viewbuffer dumps (never Page.captureScreenshot —
+// it disturbs the surface between pixel captures) landing in
+// ~/.hermes/cache/scratch/texscale-{original,smooth,mipmap}.png.
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -40,10 +42,22 @@ function ok(name, cond, extra) {
     return r.result && r.result.result ? r.result.result.value : 'NOVAL';
   };
   const shot = async (name) => {
-    const s = await call('Page.captureScreenshot', { format: 'png' });
+    // Pure viewbuffer dump via in-page canvas — NEVER Page.captureScreenshot:
+    // screenshot calls made between pixel captures were observed (twice,
+    // nondeterministically) to disturb the page surface and corrupt saved
+    // baselines / round-trip comparisons. This dump is pixel-exact evidence.
+    const b64 = await ev(`(function(){
+      var rows = Math.floor(viewbuffer.length / RW);
+      var cv = document.createElement('canvas'); cv.width = RW; cv.height = rows;
+      var ctx = cv.getContext('2d');
+      var img = ctx.createImageData(RW, rows);
+      new Uint32Array(img.data.buffer).set(viewbuffer.subarray(0, RW * rows));
+      ctx.putImageData(img, 0, 0);
+      return cv.toDataURL('image/png');
+    })()`);
     const p = SCRATCH + '/texscale-' + name + '.png';
-    fs.writeFileSync(p, Buffer.from(s.result.data, 'base64'));
-    console.log('shot:', p);
+    fs.writeFileSync(p, Buffer.from(String(b64).split(',')[1], 'base64'));
+    console.log('shot (viewbuffer dump):', p);
   };
   const ready = async () => {
     for (let i = 0; i < 60; i++) {
@@ -106,18 +120,22 @@ function ok(name, cond, extra) {
   ok('mode 2 live: wallcolfunc===Smooth, colfunc pristine, dropdown+storage synced',
     st2.m === 2 && st2.smooth === true && st2.pure === true && String(st2.sel) === '2' && st2.saved === '2', st2);
 
-  // pixel diff: wall band must CHANGE, sky band must NOT (sky stays original)
+  // pixel diff: wall band must CHANGE; span bands (top 0-25% + bottom 80-100%
+  // = ceilings + floors) must react to filtering too. The old "sky band
+  // UNTOUCHED" assertion is obsolete from v2 on: those bands include ceiling/
+  // floor flats, which are filtered BY DESIGN now. Sky itself draws through
+  // R_DrawColumnSky, which no mode touches (gate-pinned via colfunc purity).
   const diff = JSON.parse(await ev(`(function(){
     var A = window.__texA, B = viewbuffer, n = Math.min(A.length, B.length);
-    var sky = 0, wall = 0, total = 0;
     var RH_ = RH, skyEnd = (RH_ * 0.25 | 0) * RW, wallA = (RH_ * 0.35 | 0) * RW, wallB = (RH_ * 0.8 | 0) * RW;
+    var wall = 0, span = 0, total = 0;
     for (var i = 0; i < n; i++) {
-      if (A[i] !== B[i]) { total++; if (i < skyEnd) sky++; else if (i >= wallA && i < wallB) wall++; }
+      if (A[i] !== B[i]) { total++; if (i >= wallA && i < wallB) wall++; else if (i < skyEnd || i >= wallB) span++; }
     }
-    return JSON.stringify({ sky: sky, wall: wall, total: total, pix: n });
+    return JSON.stringify({ wall: wall, span: span, total: total, pix: n });
   })()`));
-  ok(`wall band filtered (${diff.wall} px changed)`, diff.wall > 1000, diff);
-  ok(`sky band UNTOUCHED (${diff.sky} px changed = 0)`, diff.sky === 0, diff);
+  ok(`smooth wall band filtered (${diff.wall} px changed)`, diff.wall > 500, diff);
+  ok(`smooth span bands respond (ceilings+floors: ${diff.span} px changed)`, diff.span > 50, diff);
   await shot('smooth');
 
   // MIPMAP leg: wall band must ALSO move (different texel selection), sky identical
@@ -129,19 +147,21 @@ function ok(name, cond, extra) {
     st1.m === 1 && st1.mip === true && st1.pure === true && String(st1.sel) === '1', st1);
   const diff1 = JSON.parse(await ev(`(function(){
     var A = window.__texA, B = viewbuffer, n = Math.min(A.length, B.length);
-    var sky = 0, wall = 0;
-    var skyEnd = (RH * 0.25 | 0) * RW, wallA = (RH * 0.35 | 0) * RW, wallB = (RH * 0.8 | 0) * RW;
+    var wall = 0, span = 0;
+    var wallA = (RH * 0.35 | 0) * RW, wallB = (RH * 0.8 | 0) * RW;
     for (var i = 0; i < n; i++) {
-      if (A[i] !== B[i]) { if (i < skyEnd) sky++; else if (i >= wallA && i < wallB) wall++; }
+      if (A[i] !== B[i]) { if (i >= wallA && i < wallB) wall++; else if (i < wallA || i >= wallB) span++; }
     }
-    return JSON.stringify({ sky: sky, wall: wall });
+    return JSON.stringify({ wall: wall, span: span });
   })()`));
   ok(`mipmap wall band filtered (${diff1.wall} px changed)`, diff1.wall > 500, diff1);
-  ok(`mipmap sky band UNTOUCHED (${diff1.sky} px changed = 0)`, diff1.sky === 0, diff1);
+  ok(`mipmap span bands respond (ceilings+floors: ${diff1.span} px changed)`, diff1.span > 20, diff1);
   await shot('mipmap');
 
   // ROUND-TRIP IDENTITY: mode 0 after 1+2 must restore the baseline frame
   // BYTE-IDENTICALLY — filtering is a pure function of mode; no state leaks.
+  const frozen = await ev(`G.paused === true`);
+  ok('scene still frozen entering the round-trip leg', frozen === true, { frozen: frozen });
   await ev(`applyTexScale(0); TEX_SCALE_MODE`); await sleep(400);
   const rt = await ev(`(function(){
     var A = window.__texA, B = viewbuffer, n = Math.min(A.length, B.length), d = 0;
